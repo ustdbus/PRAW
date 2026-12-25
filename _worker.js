@@ -82,7 +82,8 @@ const KV_SUB_TOKEN = "auth:subToken";
 // 旧版本曾写入的登录失败计数 KV 键已废弃，本版本对它不再有任何读 / 写 / 删操作。
 // VPN Gate 落地节点库存快照：{at, nodes}（详见第 8.2 节）。每次 YAML /sub 先直读它，
 // 上游成功后立刻用最新版（≤24 个）原样覆写，不设过期；上游失败保持原样。
-// v2：节点命名改为「<CC>住宅/机房-<n>」，旧 key（VPNGate-CC-n 命名）不再读取
+// v2：KV 键沿用 v2；节点展示名升级为「<国旗> <中文国名>-<住宅/机房>-<n>」（国旗与国名间有一个空格，如 🇯🇵 日本-住宅-1），
+// 旧 key（VPNGate-CC-n 命名）不再读取；v2 库存里的旧名（JP住宅-1）读入时自动迁移成新展示名
 const KV_VPNGATE = "vpngate:pool:v2";
 
 const COOKIE_NAME = "warp_auth";
@@ -1341,10 +1342,10 @@ const MIHOMO_TEMPLATE = `
 #   __VPNGATE_PROXIES__  位于 proxies: 之下（__PROXIES__ 行之后），独占一行（保留 2 空格缩进）。
 #                   生成时被替换为 VPN Gate OpenVPN 落地节点列表项；无可用节点时整行删除。
 #   __LANDING_PROXIES__  位于「🏠 落地选择」分组的 proxies: 行（独占该行的值位置）。
-#                   生成时被替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "AU住宅-1", "JP住宅-1", ...]。
+#                   生成时被替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "🇦🇺 澳大利亚-住宅-1", "🇯🇵 日本-住宅-1", ...]。
 #                   首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果）。
 #                   其余成员先排序再添加：国家代码 ASCII 升序 → 住宅优先于机房 → 序号数值升序
-#                   （故 JP住宅-2 排在 JP住宅-10 前、JP住宅-* 全部排在 JP机房-* 前）。
+#                   （故 🇯🇵 日本-住宅-2 排在 🇯🇵 日本-住宅-10 前、🇯🇵 日本-住宅-* 全部排在 🇯🇵 日本-机房-* 前）。
 #                   排序只作用于本分组，proxies: 里的落地节点定义顺序（库存 + 上游合并顺序）不变。
 #
 # 校验（生成后必做，替换后的成品文件）：
@@ -2507,11 +2508,19 @@ function renderNodeNames(nodeNames) {
 }
 
 /**
- * 落地节点名的分解正则（带捕获组）：国家代码 / 类别（住宅|机房）/ 序号。
- * 合法形态与 VPNGATE_NAME_RE（`^[A-Z0-9]+(?:住宅|机房)-[1-9]\d*$`）完全一致，仅供排序取键使用；
- * 改动命名规则时这两处必须同步（VPNGATE_NAME_RE 是校验，本正则只负责拆出排序用的三段）。
+ * 从落地节点名开头的国旗 emoji（两个区域指示符字母，如 🇯🇵）反解出国家代码（"JP"）。
+ * 区域指示符 U+1F1E6..U+1F1FF 依次对应 A..Z；不是两位区域指示符开头（如白旗 🏳️ / 旧命名）返回空串。
+ * @param {string} name 节点名
+ * @returns {string} 两位大写国家代码或空串
  */
-const VPNGATE_SORT_NAME_RE = /^([A-Z0-9]+)(住宅|机房)-([1-9]\d*)$/;
+function vpnGateCountryCodeFromFlag(name) {
+    const chars = Array.from(String(name === null || name === undefined ? "" : name));
+    if (chars.length < 2) return "";
+    const a = chars[0].codePointAt(0);
+    const b = chars[1].codePointAt(0);
+    if (a < 0x1F1E6 || a > 0x1F1FF || b < 0x1F1E6 || b > 0x1F1FF) return "";
+    return String.fromCharCode(65 + (a - 0x1F1E6), 65 + (b - 0x1F1E6));
+}
 /** 落地节点类别在「🏠 落地选择」成员列表里的排序优先级：住宅在前（0），机房在后（1）。 */
 const VPNGATE_SORT_RANK_HOME = 0;
 const VPNGATE_SORT_RANK_IDC = 1;
@@ -2527,17 +2536,29 @@ function normalizeVpnGateName(name) {
 
 /**
  * 取落地节点名的排序键：国家代码 / 类别优先级 / 序号数值。
- * 名字不符合 VPNGATE_NAME_RE 时返回 null（调用方按「非法名排在所有合法名之后」处理）。
+ *
+ * 节点命名为「<国旗 emoji> <中文国家名>-<住宅|机房>-<序号>」（国旗与国名之间有一个空格，如 `🇯🇵 日本-住宅-1`）：
+ *   - 国家代码从开头的国旗 emoji 反解（区域指示符 → 字母），因此仍能按 ISO 代码 ASCII 升序排列；
+ *   - 类别与序号取名字末尾的 `-(住宅|机房)-<序号>`（国家名里允许出现连字符，不影响后缀匹配）；
+ *   - 白旗 🏳️（上游国家代码缺失 / 非 ISO 码时的兜底）没有国家代码，按 `ZZZ` 排在所有真实国家之后；
+ *   - 不符合 `VPNGATE_NAME_RE` 的名字（旧命名、无空格展示名 `🇯🇵日本-住宅-1`、缺国名如 `🇯🇵 -住宅-1`、含换行等）返回 null（排在最后，调用方按「非法名排在所有合法名之后」处理）。
  * @param {string} name 归一化后的节点名
  * @returns {{cc: string, rank: number, index: number}|null} 排序键；非法名返回 null
  */
 function vpnGateSortKey(name) {
-    const parts = VPNGATE_SORT_NAME_RE.exec(name);
-    if (parts === null) return null;
+    const text = normalizeVpnGateName(name);
+    if (!VPNGATE_NAME_RE.test(text)) return null;
+    const suffix = /-(住宅|机房)-([1-9]\d*)$/.exec(text);
+    if (suffix === null) return null;
+    let cc = vpnGateCountryCodeFromFlag(text);
+    if (!cc) {
+        if (!text.startsWith("🏳️")) return null;
+        cc = "ZZZ";
+    }
     return {
-        cc: parts[1],
-        rank: parts[2] === VPNGATE_LABEL_HOME ? VPNGATE_SORT_RANK_HOME : VPNGATE_SORT_RANK_IDC,
-        index: Number(parts[3]),
+        cc,
+        rank: suffix[1] === VPNGATE_LABEL_HOME ? VPNGATE_SORT_RANK_HOME : VPNGATE_SORT_RANK_IDC,
+        index: Number(suffix[2]),
     };
 }
 
@@ -2545,11 +2566,11 @@ function vpnGateSortKey(name) {
  * 「🏠 落地选择」成员列表的排序比较器（内部函数，不导出；纯函数、确定性、严格全序，绝不返回 NaN）。
  *
  * 排序键优先级：
- *   1. 国家代码（名字前缀 `[A-Z0-9]+`）按 ASCII 升序（`AU` < `JP` < `KR` → 同国节点连成一段）；
+ *   1. 国家代码（由国旗 emoji 反解出的 ISO 代码）按 ASCII 升序（`AU` < `JP` < `KR` → 同国节点连成一段）；
  *   2. 同一国家内 `住宅` 排在 `机房` 前（VPNGATE_LABEL_HOME 优先于 VPNGATE_LABEL_IDC）；
- *   3. 同一国家 + 类别内序号按数值升序（`JP住宅-2` 在 `JP住宅-10` 前，不做字典序比较）；
- * 不符合 VPNGATE_NAME_RE 的名字（防御性分支，正常流程不会出现）排在所有合法名之后，按字符串码升序；
- * 键完全相同时返回 0，由 sort 的稳定性保持原有相对顺序。
+ *   3. 同一国家 + 类别内序号按数值升序（`🇯🇵 日本-住宅-2` 在 `🇯🇵 日本-住宅-10` 前，不做字典序比较）；
+ * 不符合新命名格式的名字（旧命名 / 防御性分支，正常流程不会出现）排在所有合法名之后，按字符串码升序；
+ * 白旗节点（无国家代码）同样排在真实国家之后；键完全相同时返回 0，由 sort 的稳定性保持原有相对顺序。
  * @param {*} a 成员名
  * @param {*} b 成员名
  * @returns {number} 负数 / 0 / 正数（-1 / 0 / 1）
@@ -2572,7 +2593,8 @@ function compareVpnGateNames(a, b) {
 }
 
 /**
- * 把「🏠 落地选择」分组的成员列表渲染成流式列表（`["🚀 节点选择"]` 或 `["🚀 节点选择", "AU住宅-1", "JP住宅-1", ...]`）。
+ * 把「🏠 落地选择」分组的成员列表渲染成流式列表（`["🚀 节点选择"]` 或
+ * `["🚀 节点选择", "🇦🇺 澳大利亚-住宅-1", "🇯🇵 日本-住宅-1", ...]`）。
  * 首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果，行为等价于「不套落地」）；
  * 其余成员先排序再添加（见 compareVpnGateNames：国家代码升序 → 住宅优先于机房 → 序号数值升序），
  * 避免多国节点交错、序号跳跃；空名（null / undefined / ""）照旧跳过；不修改传入数组。
@@ -2603,7 +2625,7 @@ function renderLandingProxies(vpnGateNames) {
  *   - __VPNGATE_PROXIES__  独占行，有落地节点则替换为节点块（其前补 1 个空行，与 WARP 节点块
  *                          的分块风格一致），无则整行删除（不留空行）；
  *   - __NODE_NAMES__       行内替换为全部 WARP 节点名（🚀 节点选择 / ⚡ 自动选择 两组各一次）；
- *   - __LANDING_PROXIES__  行内替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "AU住宅-1", "JP住宅-1", ...]；
+ *   - __LANDING_PROXIES__  行内替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "🇦🇺 澳大利亚-住宅-1", "🇯🇵 日本-住宅-1", ...]；
  *                          首项固定「🚀 节点选择」，其余节点先排序再添加
  *                          （国家代码升序 → 住宅优先于机房 → 序号数值升序，见 compareVpnGateNames）。
  *
@@ -2880,7 +2902,9 @@ function 生成Shadowrocket订阅(wg, masque, endpoints = CFG.endpoints, include
  *   - 只收内联 ca / cert / key 齐全的 profile：缺凭据无法渲染出站；
  *   - 落地节点经载体拨出：节点块固定带 dialer-proxy（指向「🚀 节点选择」）；
  *   - 家宽 / 机房用离线先验：HostName 以 public-vpn 开头视为机房（排序靠后），其余按家宽；
- *   - 节点命名：`<国家代码>住宅-<序号>`（家宽）/ `<国家代码>机房-<序号>`（public-vpn 机房）；
+ *   - 节点命名：`<国旗> <中文国家名>-<住宅|机房>-<序号>`（国旗与国名间有一个空格），如 `🇯🇵 日本-住宅-1`、`🇯🇵 日本-机房-1`
+ *     （国旗由上游 `CountryShort` 转区域指示符；中文名统一由 Intl.DisplayNames 生成，
+ *     不做特殊覆盖；Intl 翻译不到时退回上游 `CountryLong` 或国家代码 + 白旗 🏳️）；
  *   - 池是「库存 + 最新版」两层语义：KV 里存的是上一次成功拉取的库存快照（≤24）；
  *     每次 YAML /sub 都直读库存 + 实时请求上游：上游成功 → 先把最新版原样覆写进 KV
  *     （不设过期，上游故障期间库存也不会丢），再把「覆盖前库存 + 最新版」按 host|port
@@ -2888,6 +2912,10 @@ function 生成Shadowrocket订阅(wg, masque, endpoints = CFG.endpoints, include
  *   - 拉取为流式读取 + 6s 超时：超时 / 读流中断时保留已完整收到的 CSV 行继续解析
  *     （上游慢响应下也能产出住宅节点）；完全无可用行 / 非 2xx / 连接失败按上游失败处理，
  *     不覆盖 KV（避免把可用库存清成空池）。
+ *   - 每次拉取（即每次 YAML 订阅）在返回前输出且仅输出一条 `[vpngate] {json}` 日志：
+ *     `{"kv":库存有效节点数,"upstream":上游本次有效节点数,"merged":最终下发节点数,"stats":{分组计数}}`
+ *     （见 summarizeVpnGateNodeStats / logVpnGatePoolStats），只含数量与「国家代码 + 类别」分组名，
+ *     不含 token / host / 端口 / 凭据；日志失败静默忽略，绝不影响订阅响应。
  * 任何失败（网络、解析、KV）都不影响订阅生成：落地节点为空时「🏠 落地选择」只剩 ["🚀 节点选择"]。
  * ------------------------------------------------------------------------- */
 
@@ -2907,10 +2935,20 @@ const VPNGATE_DIALER_PROXY = "🚀 节点选择";
 const VPNGATE_LABEL_HOME = "住宅";
 const VPNGATE_LABEL_IDC = "机房";
 /**
- * 落地节点名的合法格式（校验 KV 里可能存在的旧版本 / 损坏节点）。
- * 形如 `JP住宅-1`、`KR机房-2`：国家代码（大写字母/数字）+ 类别（住宅|机房）+ 连字符 + 从 1 递增的序号。
+ * 落地节点名的合法格式（当前展示命名）。
+ * 形如 `🇯🇵 日本-住宅-1`、`🇯🇵 日本-机房-2`：国旗 emoji（两位区域指示符或白旗 🏳️）+ 一个空格 +
+ * 非空国家名 + `-(住宅|机房)-` + 从 1 递增的序号（无前导零）。
  */
-const VPNGATE_NAME_RE = /^[A-Z0-9]+(?:住宅|机房)-[1-9]\d*$/;
+const VPNGATE_NAME_RE = /^(?:[\u{1F1E6}-\u{1F1FF}]{2}|🏳️) .+-(?:住宅|机房)-[1-9]\d*$/u;
+/**
+ * 旧命名格式（`JP住宅-1` / `KR机房-2`）：只用于兼容迁移已存在的 KV 库存（v2 键）。
+ * 读到旧名节点时 vpnGateStockNodes 会经 nameVpnGateNodes 统一改成新展示名，下游不再产生旧名。
+ */
+const VPNGATE_LEGACY_NAME_RE = /^[A-Z0-9]+(?:住宅|机房)-[1-9]\d*$/;
+/**
+ * 国家代码别名：上游偶尔用非 ISO 写法时映射到 ISO 3166-1 alpha-2，保证国旗 emoji 与中文名正确。
+ */
+const VPNGATE_COUNTRY_CODE_ALIASES = Object.freeze({ UK: "GB" });
 /** CSV 最多解析的行数（解析满即停）。 */
 const VPNGATE_PARSE_CAP = 600;
 /** 请求 VPN Gate API 时携带的 User-Agent。 */
@@ -3242,7 +3280,7 @@ function selectVpnGateNodes(nodes, max) {
     const covered = new Set();
     for (const node of nodes) {
         if (picked.length >= limit) break;
-        const cc = sanitizeCountryCode(node.countryShort);
+        const cc = normalizeVpnGateCountryCode(node.countryShort);
         if (covered.has(cc)) continue;
         covered.add(cc);
         picked.push(node);
@@ -3258,21 +3296,130 @@ function selectVpnGateNodes(nodes, max) {
 }
 
 /**
- * 给选中的节点命名：`<CC>住宅-<n>`（家宽）或 `<CC>机房-<n>`（public-vpn 机房）。
- * 序号按 `(国家代码 | 类别)` 维度在最终选点顺序中从 1 递增，保证唯一且可读
- * （如 `JP住宅-1`、`JP住宅-2`、`JP机房-1` 各自独立计数）。
+ * 把两位 ISO 国家/地区代码转成国旗 emoji（区域指示符字母）：JP → 🇯🇵。
+ * 仅接受两位大写字母，其它输入返回白旗 🏳️（不伪造不存在的国旗）。
+ * @param {string} countryCode 两位大写国家代码
+ * @returns {string}
+ */
+function vpnGateFlagEmoji(countryCode) {
+    const cc = String(countryCode === null || countryCode === undefined ? "" : countryCode).toUpperCase();
+    if (!/^[A-Z]{2}$/.test(cc)) return "🏳️";
+    return String.fromCodePoint(
+        0x1F1E6 + cc.charCodeAt(0) - 65,
+        0x1F1E6 + cc.charCodeAt(1) - 65,
+    );
+}
+
+/** Intl.DisplayNames("zh-Hans", {type:"region"}) 惰性实例：undefined=未初始化，null=环境不可用。 */
+let vpnGateRegionDisplayNames;
+/**
+ * 取懒加载的中文地区名显示器；运行环境不支持 Intl.DisplayNames 时返回 null（调用方回退英文名/代码）。
+ * @returns {Intl.DisplayNames|null}
+ */
+function vpnGateRegionNames() {
+    if (vpnGateRegionDisplayNames !== undefined) return vpnGateRegionDisplayNames;
+    try {
+        vpnGateRegionDisplayNames = new Intl.DisplayNames(["zh-Hans"], { type: "region" });
+    } catch {
+        vpnGateRegionDisplayNames = null;
+    }
+    return vpnGateRegionDisplayNames;
+}
+
+/**
+ * 归一国家代码：大写、只留 [A-Z0-9]、为空用 "XX"，再应用别名映射（如 UK → GB）。
+ * @param {unknown} raw 原始 CountryShort（或已归一代码）
+ * @returns {string} 归一后的国家代码（至少 "XX"）
+ */
+function normalizeVpnGateCountryCode(raw) {
+    const cc = sanitizeCountryCode(raw);
+    return VPNGATE_COUNTRY_CODE_ALIASES[cc] || cc;
+}
+
+/**
+ * 解析节点的展示用国家信息：国旗 emoji + 中文国家名（无任何特殊地区名覆盖）。
+ * 规则：
+ *   1) 两位字母代码交给 Intl.DisplayNames("zh-Hans") 翻译；返回值等于代码本身或「未知地区」视为不认识；
+ *   2) 不认识 / 非两位代码 / Intl 不可用：白旗 🏳️ + 上游 CountryLong（没有则用国家代码），避免出现伪国旗；
+ *      `countryLong` 内部的换行 / 行分隔符（`\r`、`\n`、U+2028、U+2029）会先折叠为空格再去除首尾空白。
+ * @param {string} cc 已归一的国家代码
+ * @param {unknown} countryLong 上游 CountryLong 原文（可空）
+ * @returns {{cc: string, flag: string, name: string}}
+ */
+function resolveVpnGateCountry(cc, countryLong) {
+    const longName = String(countryLong === null || countryLong === undefined ? "" : countryLong)
+        .replace(/[\r\n\u2028\u2029]+/g, " ")
+        .trim();
+    if (/^[A-Z]{2}$/.test(cc)) {
+        let localized = "";
+        const display = vpnGateRegionNames();
+        if (display) {
+            try {
+                localized = String(display.of(cc) || "").trim();
+            } catch {
+                localized = "";
+            }
+        }
+        if (localized && localized !== cc && localized !== "未知地区") {
+            return { cc, flag: vpnGateFlagEmoji(cc), name: localized };
+        }
+    }
+    return { cc, flag: "🏳️", name: longName || cc };
+}
+
+/**
+ * 取节点所属国家代码：优先节点上的 countryShort 字段；缺失（旧库存 / 手工构造）时从名字兜底：
+ * 先试旧命名 `JP住宅-1` 的字面前缀，再试新命名的国旗 emoji 反解；都没有则 "XX"。
+ * @param {object} node 落地节点
+ * @returns {string} 归一后的国家代码（至少 "XX"）
+ */
+function vpnGateNodeCountryCode(node) {
+    const rawShort = node && node.countryShort;
+    if (rawShort !== null && rawShort !== undefined && String(rawShort).trim() !== "") {
+        return normalizeVpnGateCountryCode(rawShort);
+    }
+    const name = node && typeof node.name === "string" ? node.name : "";
+    const legacy = /^([A-Z0-9]+)(?:住宅|机房)-[1-9]\d*$/.exec(name);
+    if (legacy) return normalizeVpnGateCountryCode(legacy[1]);
+    const fromFlag = vpnGateCountryCodeFromFlag(name);
+    if (fromFlag) return normalizeVpnGateCountryCode(fromFlag);
+    return "XX";
+}
+
+/**
+ * 取节点类别（住宅 / 机房）：优先 classRank（0=住宅，1=机房）；缺失时从名字后缀兜底。
+ * @param {object} node 落地节点
+ * @returns {string} VPNGATE_LABEL_HOME 或 VPNGATE_LABEL_IDC
+ */
+function vpnGateNodeLabel(node) {
+    if (node && node.classRank === 1) return VPNGATE_LABEL_IDC;
+    if (node && node.classRank === 0) return VPNGATE_LABEL_HOME;
+    const name = node && typeof node.name === "string" ? node.name : "";
+    const suffix = /-(住宅|机房)-[1-9]\d*$/.exec(name) || /(住宅|机房)-[1-9]\d*$/.exec(name);
+    return suffix && suffix[1] === VPNGATE_LABEL_IDC ? VPNGATE_LABEL_IDC : VPNGATE_LABEL_HOME;
+}
+
+/**
+ * 给选中的节点命名：`<国旗> <中文国家名>-<住宅|机房>-<n>`（国旗与国名间有一个空格），
+ * 如 `🇯🇵 日本-住宅-1`、`🇯🇵 日本-机房-1`。
+ * 国旗与中文名来自节点上的 countryShort（上游 CountryShort 归一）与 countryLong（兜底英文名）；
+ * 序号按 `(展示前缀 | 类别)` 维度在最终选点顺序中从 1 递增，保证唯一且可读
+ * （如 `🇯🇵 日本-住宅-1`、`🇯🇵 日本-住宅-2`、`🇯🇵 日本-机房-1` 各自独立计数；
+ *   兜底英文名恰好相同也能靠序号区分，节点名不会重复）。
  * @param {object[]} nodes 选中的节点
  * @returns {object[]} 带 name 字段的新节点数组（不改原对象）
  */
 function nameVpnGateNodes(nodes) {
     const counters = new Map();
-    return nodes.map((node) => {
-        const cc = sanitizeCountryCode(node && node.countryShort);
-        const label = node && node.classRank === 1 ? VPNGATE_LABEL_IDC : VPNGATE_LABEL_HOME;
-        const key = `${cc}|${label}`;
+    return (Array.isArray(nodes) ? nodes : []).map((node) => {
+        const cc = vpnGateNodeCountryCode(node);
+        const country = resolveVpnGateCountry(cc, node && node.countryLong);
+        const label = vpnGateNodeLabel(node);
+        const prefix = `${country.flag} ${country.name}`;
+        const key = `${prefix}|${label}`;
         const index = (counters.get(key) || 0) + 1;
         counters.set(key, index);
-        return { ...node, name: `${cc}${label}-${index}` };
+        return { ...node, name: `${prefix}-${label}-${index}` };
     });
 }
 
@@ -3301,6 +3448,8 @@ function buildVpnGatePool(csvText) {
             ...parsed,
             hostName,
             countryShort: String(fields[6] === null || fields[6] === undefined ? "" : fields[6]).trim(),
+            // CountryLong（上游英文国名，如 "Japan"）：中文名兜底时使用，仅在 Intl 不认识该代码时生效
+            countryLong: String(fields[5] === null || fields[5] === undefined ? "" : fields[5]).trim(),
             // 离线先验：public-vpn 前缀是机房（排后），其余视为家宽（排前）
             classRank: /^public-vpn/i.test(hostName) ? 1 : 0,
             score: toFiniteNumber(fields[2]),
@@ -3314,15 +3463,17 @@ function buildVpnGatePool(csvText) {
 
 /**
  * 校验一条落地节点是否还能用于渲染（KV 里可能存着旧版本 / 损坏数据）。
- * name 必须符合新命名格式（`JP住宅-1` / `JP机房-1`），因此旧命名缓存会被判为不可用。
+ * name 必须是当前展示命名格式（`🇯🇵 日本-住宅-1`）或旧版纯代码命名（`JP住宅-1`，仅用于库存迁移：
+ * vpnGateStockNodes 会把旧名节点交给 nameVpnGateNodes 统一改成当前展示名）；更早的 `VPNGate-JP-1`
+ * 以及任何非上述格式（含无空格展示名 `🇯🇵日本-住宅-1`）一律判不可用。
  * @param {unknown} node 待校验对象
  * @returns {boolean}
  */
 function isValidVpnGateNode(node) {
     if (!node || typeof node !== "object") return false;
     if (typeof node.name !== "string" || !node.name) return false;
-    // 只接受新命名格式（JP住宅-1 / JP机房-1），旧的 VPNGate-JP-1 缓存数据一律视为不可用
-    if (!VPNGATE_NAME_RE.test(node.name)) return false;
+    // 当前展示命名（带空格）或旧版纯代码命名（迁移兼容），两者都不匹配才丢弃
+    if (!VPNGATE_NAME_RE.test(node.name) && !VPNGATE_LEGACY_NAME_RE.test(node.name)) return false;
     if (typeof node.host !== "string" || !node.host) return false;
     if (!Number.isInteger(node.port) || node.port < PORT_MIN || node.port > PORT_MAX) return false;
     for (const field of ["ca", "cert", "key"]) {
@@ -3469,12 +3620,16 @@ function normalizeVpnGateNodes(nodes) {
  * 取 KV 里的落地节点库存（覆盖前库存）。混合损坏数据只丢坏节点，不整池作废；
  * 缺失 / nodes 非数组 / 读失败（kvJson 已吞错返回 null）→ 空库存。
  * 库存最多取 VPNGATE_MAX_NODES 个（防止外来脏数据把响应撑到 48 个以上）。
+ * 旧版库存里的纯代码命名（如 `JP住宅-1`，v2 键上线早期写入）
+ * 在这里经 nameVpnGateNodes 统一改成当前「国旗 + 空格 + 中文国名」展示名（`🇯🇵 日本-住宅-1`），
+ * 因此上游失败只回退库存时也能立刻看到新名字。
  * @param {object|null} cached KV 里读到的 {at, nodes}
- * @returns {object[]} 可用库存节点数组（可能为空）
+ * @returns {object[]} 可用库存节点数组（可能为空；name 已是新展示格式）
  */
 function vpnGateStockNodes(cached) {
     if (!cached || !Array.isArray(cached.nodes)) return [];
-    return normalizeVpnGateNodes(cached.nodes).slice(0, VPNGATE_MAX_NODES);
+    const stock = normalizeVpnGateNodes(cached.nodes).slice(0, VPNGATE_MAX_NODES);
+    return nameVpnGateNodes(stock);
 }
 
 /**
@@ -3482,8 +3637,8 @@ function vpnGateStockNodes(cached) {
  *   - 先按顺序纳入库存节点（`host|port` 去重，同端点只留先出现的那条），位置即库存顺序；
  *   - 再遍历最新版：端点已存在 → 在原位置用最新版节点替换（保留位置、数据取新）；
  *     端点不存在 → 追加到末尾；
- *   - 最后统一走 nameVpnGateNodes 重新编号（按 `国家代码|住宅/机房` 从 1 递增），
- *     因此「库存里已有 JP住宅-1」与「最新版新端点原名也叫 JP住宅-1」不会重名。
+ *   - 最后统一走 nameVpnGateNodes 重新编号（按 `展示前缀(国旗 + 空格 + 中文名)|类别` 从 1 递增），
+ *     因此「库存里已有 `🇯🇵 日本-住宅-1`」与「最新版新端点原名也叫 `🇯🇵 日本-住宅-1`」不会重名。
  * 结果只用于渲染响应（最多 48 个），绝不回写 KV（KV 里只存最新版原样 ≤24 个）。
  * @param {object[]} stock 覆盖前库存节点（来自 vpnGateStockNodes）
  * @param {object[]} fresh 本次上游最新版节点（来自 buildVpnGatePool，已校验）
@@ -3511,6 +3666,94 @@ function mergeVpnGatePools(stock, fresh) {
     return nameVpnGateNodes(merged);
 }
 
+/** 节点名解析不出「国家代码 + 类别」时的兜底统计分组键（正常节点名不会落到这里）。 */
+const VPNGATE_STATS_UNKNOWN_GROUP = "未知";
+
+/**
+ * 统计落地节点按「国家代码 + 类别」分组后的数量（日志用的纯函数）。
+ *
+ * 分组键形如 `JP住宅` / `JP机房`（日志格式与展示名解耦：展示名带国旗和中文国名，统计仍用 ASCII 代码）：
+ * 国家代码取节点 `countryShort`（缺失时从名字兜底），类别取 `classRank`（缺失时从名字兜底）；
+ * 非对象 / null / 数组节点统一归入 `未知`；普通对象缺 `countryShort` 时会先从名字（旧命名前缀或国旗）兜底、仍无则落到 `XX`，
+ * 缺 `classRank` 时从名字后缀兜底（默认 `住宅`），仅当拼出的分组键无法匹配 `国家代码+类别` 格式时才归入 `未知`。
+ * 键顺序固定，保证同一次拉取的日志可读、可逐次比对：
+ *   1) 合法分组按国家代码 ASCII 升序；
+ *   2) 同一国家内 `住宅` 排在 `机房` 前；
+ *   3) `未知` 排在所有合法分组之后。
+ * 空节点列表（或非数组）返回 `{}`。
+ * @param {object[]} nodes 最终下发的落地节点数组（读 countryShort / classRank，缺失时从 name 兜底）
+ * @returns {Record<string, number>} 分组键 → 节点数（普通对象，键的插入顺序即排序后的顺序）
+ */
+function summarizeVpnGateNodeStats(nodes) {
+    const list = Array.isArray(nodes) ? nodes : [];
+    const counts = new Map();   // 分组键 -> 节点数
+    const meta = new Map();     // 分组键 -> {unknown, cc, rank}（排序用元数据）
+    for (const node of list) {
+        const group = node && typeof node === "object" && !Array.isArray(node)
+            ? `${vpnGateNodeCountryCode(node)}${vpnGateNodeLabel(node)}`
+            : VPNGATE_STATS_UNKNOWN_GROUP;
+        const parts = /^([A-Z0-9]+)(住宅|机房)$/.exec(group);
+        const key = parts ? group : VPNGATE_STATS_UNKNOWN_GROUP;
+        if (!meta.has(key)) {
+            meta.set(key, parts
+                ? {
+                    unknown: false,
+                    cc: parts[1],
+                    rank: parts[2] === VPNGATE_LABEL_HOME ? VPNGATE_SORT_RANK_HOME : VPNGATE_SORT_RANK_IDC,
+                }
+                : { unknown: true, cc: "", rank: VPNGATE_SORT_RANK_HOME });
+        }
+        counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    const ordered = [...counts.keys()].sort((a, b) => {
+        const ma = meta.get(a);
+        const mb = meta.get(b);
+        if (ma.unknown || mb.unknown) {
+            if (ma.unknown && mb.unknown) return a < b ? -1 : a > b ? 1 : 0;
+            return ma.unknown ? 1 : -1;
+        }
+        if (ma.cc !== mb.cc) return ma.cc < mb.cc ? -1 : 1;
+        if (ma.rank !== mb.rank) return ma.rank < mb.rank ? -1 : 1;
+        return a < b ? -1 : a > b ? 1 : 0;
+    });
+    const stats = {};
+    for (const group of ordered) {
+        stats[group] = counts.get(group);
+    }
+    return stats;
+}
+
+/**
+ * 输出一条 VPN Gate 落地节点拉取统计日志（每次 loadVPNGatePool 调用恰好 1 条），形如：
+ *   `[vpngate] {"kv":12,"upstream":24,"merged":30,"stats":{"JP住宅":5,"JP机房":2,"US住宅":3}}`
+ *
+ * 四个字段：
+ *   - `kv`：本次从 KV 库存读取并归一化后的有效节点数（stock.length）；
+ *   - `upstream`：本次从上游实际解析并入选的有效节点数（fresh.length；上游失败为 0）；
+ *   - `merged`：库存与最新版合并去重后最终下发的节点数（回退库存时为库存数）；
+ *   - `stats`：最终下发节点按「国家代码 + 类别」分组的计数（见 summarizeVpnGateNodeStats），空节点为 `{}`。
+ * 日志只含数量与统计分组名，不含 token / 主机 / 端口 / 凭据 / PEM / UA。
+ * 本函数永不抛错（内部 try/catch 静默忽略）：日志只是观测手段，绝不能影响订阅响应。
+ * @param {number} kvCount KV 库存有效节点数（stock.length）
+ * @param {number} upstreamCount 上游本次有效节点数（fresh.length）
+ * @param {object[]} mergedNodes 最终返回的落地节点数组
+ * @returns {void}
+ */
+function logVpnGatePoolStats(kvCount, upstreamCount, mergedNodes) {
+    try {
+        const nodes = Array.isArray(mergedNodes) ? mergedNodes : [];
+        const payload = {
+            kv: Number.isFinite(kvCount) ? kvCount : 0,
+            upstream: Number.isFinite(upstreamCount) ? upstreamCount : 0,
+            merged: nodes.length,
+            stats: summarizeVpnGateNodeStats(nodes),
+        };
+        console.log(`[vpngate] ${JSON.stringify(payload)}`);
+    } catch {
+        // 序列化失败 / console 不可用：静默忽略，订阅照常返回
+    }
+}
+
 /**
  * 取 VPN Gate 落地节点（每次 YAML 订阅：读 KV 库存 + 实时请求上游，上游成功就更新库存）。
  * 流程：
@@ -3521,6 +3764,8 @@ function mergeVpnGatePools(stock, fresh) {
  *      （不设 expirationTtl：上游故障期间库存不会过期，直到下次成功覆写；写入的是 fresh
  *      而不是合并结果，避免 KV 越写越大），**再**返回 mergeVpnGatePools(stock, fresh)；
  *   4) fresh 为空（上游失败）：不写 / 不删 KV，直接返回 stock（至少还有库存可用）。
+ * 无论走哪条分支，返回前都调用 logVpnGatePoolStats 输出且仅输出一条 `[vpngate] {json}` 统计日志
+ * （KV 库存数 / 上游有效数 / 最终下发数 / 分组统计，见第 8.2 节）；日志失败静默忽略。
  * 永不抛错：任一步异常都退化为「只用当前已拿到的一半」（最坏返回 []）。
  * @param {object} env Worker 环境（需含 KV）
  * @returns {Promise<object[]>} 带 name 的落地节点数组（可能为空）
@@ -3543,7 +3788,10 @@ async function loadVPNGatePool(env) {
     }
 
     // 4) 上游失败：不动 KV（不覆盖、不写空池），只用库存兜底
-    if (!fresh.length) return stock;
+    if (!fresh.length) {
+        logVpnGatePoolStats(stock.length, 0, stock);
+        return stock;
+    }
 
     // 3) 上游成功：先把最新版原样写入库存（不设 TTL、不写合并结果），再合并下发
     try {
@@ -3551,11 +3799,14 @@ async function loadVPNGatePool(env) {
     } catch {
         // kvPutJson 本身已吞错；这里再兜一层，写失败不影响本次仍然下发合并结果
     }
+    let merged;
     try {
-        return mergeVpnGatePools(stock, fresh);
+        merged = mergeVpnGatePools(stock, fresh);
     } catch {
-        return stock;
+        merged = stock;
     }
+    logVpnGatePoolStats(stock.length, fresh.length, merged);
+    return merged;
 }
 
 /* ============================================================================
