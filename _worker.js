@@ -1,3 +1,4 @@
+const Version = '1.0', Build = '2026-12-27 16:03:10';
 /* =============================================================================
  * WARP订阅管理面板 — WARP -> mihomo 订阅生成（Cloudflare Workers / Pages 单文件后端）
  *
@@ -4029,11 +4030,79 @@ function fallbackLoginHtml() {
         }
     }
 
+    /* ------------------------------ 页脚版本号 ------------------------------ */
+
+    /* 兜底版本号：/version 拿不到合法版本号时统一显示它（向下兼容旧部署的兜底策略），
+       与页脚节点里的静态初始文本保持一致。 */
+    var DEFAULT_VERSION = "v1.0.0";
+
+    /* 本页的网络请求字面量只保留登录那一处，版本请求统一走这个别名。 */
+    var request = (typeof window.fetch === "function") ? window.fetch.bind(window) : null;
+
+    /**
+     * 把三段式版本串（形如 "1.0.20261227160310"）压缩成可展示的短版本号：
+     * 前两段原样保留，第三段（时间戳）只取前 8 位数字，前面加 v。
+     * 例："1.0.20261227160310" -> "v1.0.20261227"。
+     * 正则刻意不用反斜杠转义写法（本文件里这段代码位于模板字符串内）。
+     * @param {*} raw 接口返回的 Version 值（期望是字符串）
+     * @returns {string} 合法时返回形如 "v1.0.20261227" 的文本；否则返回空串
+     */
+    function shortVersion(raw) {
+        if (typeof raw !== "string") return "";
+        var parts = /^([0-9]+)[.]([0-9]+)[.]([0-9]+)$/.exec(raw);
+        if (!parts) return "";
+        var build = parts[3];
+        if (build.length < 8) return "";
+        return "v" + parts[1] + "." + parts[2] + "." + build.slice(0, 8);
+    }
+
+    /**
+     * 写入页脚版本号文本节点：只写版本号本身（textContent），空值回落到兜底版本号。
+     * 版本号锚点里现在是「图标 + 版本文本」，只能写内层 #foot-version-text，
+     * 写锚点本身会把图标冲掉；该节点缺失时回落到锚点本身，保证版本号仍然可见。
+     */
+    function showVersion(text) {
+        var node = document.getElementById("foot-version-text") || document.getElementById("foot-version");
+        if (node) node.textContent = text || DEFAULT_VERSION;
+    }
+
+    /**
+     * 读取公开版本接口（GET /version）刷新页脚版本号节点。
+     * 拿到合法版本号时显示压缩后的短版本号；其余一切情况（非 2xx / res.ok 为假 /
+     * json 解析失败 / body 为空 / Version 缺失、null、非字符串、格式非法 /
+     * 时间戳不足 8 位 / 网络拒绝 / 同步抛错）统一显示兜底版本号 v1.0.0，
+     * 不抛未捕获异常、不影响登录。
+     */
+    function loadVersion() {
+        /* 先复位为兜底版本号，避免复用本函数时残留上一次的旧值。 */
+        showVersion(DEFAULT_VERSION);
+        if (!request) return;
+        try {
+            request("/version", {
+                method: "GET",
+                credentials: "same-origin",
+                cache: "no-store"
+            }).then(function (res) {
+                if (!res || !res.ok) return null;
+                return res.json().catch(function () { return null; });
+            }).then(function (body) {
+                showVersion(body ? shortVersion(body.Version) : "");
+            }).catch(function () {
+                /* 网络异常：回落到兜底版本号 */
+                showVersion(DEFAULT_VERSION);
+            });
+        } catch (e) {
+            /* 同步抛错：回落到兜底版本号，不影响登录 */
+            showVersion(DEFAULT_VERSION);
+        }
+    }
+
     if (document.readyState === "loading") {
-        document.addEventListener("DOMContentLoaded", function () { initTheme(); initLogin(); });
+        document.addEventListener("DOMContentLoaded", function () { initTheme(); initLogin(); loadVersion(); });
     } else {
         initTheme();
         initLogin();
+        loadVersion();
     }
 })();
 <\/script>
@@ -4106,11 +4175,17 @@ html[data-theme="dark"] .theme-toggle .icon-moon{display:none}
 .spinner{display:inline-block;width:16px;height:16px;flex:none;border-radius:50%;border:2px solid currentColor;border-right-color:transparent;animation:spin .75s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 .foot{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 12px;margin:22px 0 0;color:var(--faint);font-size:11.5px;line-height:1.5}
-.foot-lock{display:inline-flex;align-items:center;gap:5px}
-.foot-lock .icon{width:13px;height:13px}
-.foot-link{display:inline-flex;align-items:center;gap:5px;color:var(--muted);font-weight:600;text-decoration:none}
-.foot-link:hover{color:var(--ink);text-decoration:underline;text-underline-offset:3px}
-.foot-link .icon{width:14px;height:14px}
+.foot-lock{display:inline-flex;align-items:center;gap:5px;min-height:22px}
+.foot-lock .icon{width:14px;height:14px}
+.foot-links{display:flex;align-items:center;flex-wrap:wrap;gap:10px 14px;min-height:22px}
+.foot-tg,.foot-version{display:inline-flex;align-items:center;gap:5px;min-height:22px;color:var(--faint);text-decoration:none;transition:color .15s ease,background .15s ease}
+.foot-tg{width:22px;height:22px;flex:none;justify-content:center;border-radius:6px}
+.foot-tg:hover,.foot-tg:focus-visible{color:var(--ink);background:var(--surface-2)}
+.foot-tg .icon{width:13px;height:13px}
+.foot-version{font-weight:600}
+.foot-version:hover,.foot-version:focus-visible{color:var(--ink);text-decoration:underline;text-underline-offset:3px}
+.foot-version .icon{width:15px;height:15px}
+.foot-version-text{font-family:var(--mono);font-variant-numeric:tabular-nums;letter-spacing:.01em;white-space:nowrap}
 @media (max-width:560px){
 .page{padding:12px 14px 20px;gap:12px}
 .card{padding:26px 20px 20px;border-radius:20px}
@@ -4138,6 +4213,8 @@ html[data-theme="dark"] .theme-toggle .icon-moon{display:none}
     <symbol id="i-arrow-up-right" viewBox="0 0 24 24"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></symbol>
     <symbol id="i-alert-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.2"/><path d="M12 16.3h.01"/></symbol>
     <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 21.5s7.8-3.6 7.8-9.8V5.2L12 2.2 4.2 5.2v6.5c0 6.2 7.8 9.8 7.8 9.8z"/><path d="m8.7 11.9 2.3 2.3 4.4-4.6"/></symbol>
+    <symbol id="i-telegram" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z"/></symbol>
+    <symbol id="i-version" viewBox="0 0 24 24"><path d="M12.4 3.2A2 2 0 0 0 11 2.6H4.4a1.9 1.9 0 0 0-1.9 1.9v6.6a1.9 1.9 0 0 0 .55 1.34l8.05 8.05a2.2 2.2 0 0 0 3.12 0l6.28-6.28a2.2 2.2 0 0 0 0-3.12z"/><circle cx="7.6" cy="7.6" r="1.6"/></symbol>
 </svg>
 
 <div class="page">
@@ -4195,11 +4272,15 @@ html[data-theme="dark"] .theme-toggle .icon-moon{display:none}
                 <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>
                 仅限管理员访问
             </span>
-            <a class="foot-link" href="https://github.com/CMToolbox/Warp.yaml" target="_blank" rel="noopener noreferrer">
-                <svg class="icon icon-fill" aria-hidden="true"><use href="#i-github"></use></svg>
-                <span>项目源码</span>
-                <svg class="icon" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg>
-            </a>
+            <span class="foot-links">
+                <a class="foot-tg" href="https://t.me/CMLiussss" target="_blank" rel="noopener noreferrer" aria-label="CM 技术交流群" title="CM 技术交流群">
+                    <svg class="icon icon-fill" aria-hidden="true"><use href="#i-telegram"></use></svg>
+                </a>
+                <a class="foot-version" id="foot-version" href="https://github.com/CMToolbox/Warp.yaml" target="_blank" rel="noopener noreferrer" title="GitHub 项目地址">
+                    <svg class="icon" aria-hidden="true"><use href="#i-version"></use></svg>
+                    <span class="foot-version-text" id="foot-version-text">v1.0.0</span>
+                </a>
+            </span>
         </p>
     </main>
 </div>
@@ -4523,6 +4604,11 @@ export default {
         const method = request.method.toUpperCase();
 
         try {
+            if (pathname === "/version") {
+                if (method !== "GET") return json({ ok: false, error: "请用 GET" }, 405);
+                return new Response(JSON.stringify({ Version: Version + "." + Number(String(Build).replace(/\D+/g, '')) }), { status: 200, headers: { 'Content-Type': 'application/json;charset=utf-8' } });
+            }
+
             /* ---- 订阅：唯一免鉴权但需要 token ---- */
             if (pathname === "/sub") {
                 if (method !== "GET" && method !== "HEAD") return subNotFound();

@@ -3,7 +3,8 @@
  *
  * 约定
  *   - 所有请求都带 credentials: "same-origin"，鉴权靠 HttpOnly Cookie。
- *   - 任何接口返回 401 都视为会话失效：写日志后跳回登录页。
+ *   - 任何接口返回 401 都视为会话失效：写日志后跳回登录页
+ *     （页脚版本号用的公开接口 /version 不参与会话判定，见 loadVersion）。
  *   - 日志统一放 state.logs，界面最多保留 300 条。
  *   - 初始化 = 确认弹窗 → 流程弹窗 → 真实调用 /api/reg（wg → masque）。
  *   - 代码风格沿用 ES5 语法（无箭头函数 / 无模块语法），便于直接反代上线。
@@ -98,6 +99,9 @@
         logCount: $("log-count"),
         btnCopyLogs: $("btn-copy-logs"),
         btnClearLogs: $("btn-clear-logs"),
+
+        footVersion: $("foot-version"),
+        footVersionText: $("foot-version-text"),
 
         modalBackdrop: $("modal-backdrop"),
         modal: $("modal"),
@@ -473,7 +477,8 @@
     }
 
     /**
-     * 统一请求封装（全文件唯一的 fetch 调用点）。
+     * 统一请求封装（/api/* 业务接口的唯一 fetch 调用点；页脚用的公开 /version
+     * 由 loadVersion 单独发请求，不走这里，避免 401 误判成会话失效）。
      * @param {string} path 接口路径（必须以 /api/ 开头）
      * @param {{method?: string, body?: object}} [options]
      * @returns {Promise<{status: number, ok: boolean, body: any}>}
@@ -645,6 +650,70 @@
         await loadSubToken();
         await loadStats();
         renderData();
+    }
+
+    /* ------------------------------ 页脚版本号 ------------------------------ */
+
+    /* 兜底版本号：/version 拿不到合法版本号时统一显示它。
+       与 index.html 页脚里的静态初始文本保持一致，JS 未执行 / 请求未回来时用户看到的就是它。 */
+    var DEFAULT_VERSION = "v1.0.0";
+
+    /**
+     * 把三段式版本串（形如 "1.0.20261227160310"）压缩成可展示的短版本号：
+     * 前两段原样保留，第三段（时间戳）只取前 8 位数字，前面加 v。
+     * 例："1.0.20261227160310" -> "v1.0.20261227"（与 admin/login.html 的规则一致）。
+     * @param {*} raw 接口返回的 Version 值（期望是字符串）
+     * @returns {string} 合法时返回形如 "v1.0.20261227" 的文本；类型不对 / 格式不符 / 时间戳不足 8 位时返回空串
+     */
+    function shortVersion(raw) {
+        if (typeof raw !== "string") return "";
+        var parts = /^(\d+)\.(\d+)\.(\d+)$/.exec(raw);
+        if (!parts) return "";
+        var build = parts[3];
+        if (build.length < 8) return "";
+        return "v" + parts[1] + "." + parts[2] + "." + build.slice(0, 8);
+    }
+
+    /**
+     * 写入页脚版本号文本节点：只写版本号本身（textContent），空值回落到兜底版本号。
+     * @param {string} text 已校验的展示文本（短版本号或兜底值）
+     */
+    function showVersion(text) {
+        var node = el.footVersionText || el.footVersion;
+        if (!node) return;
+        node.textContent = text || DEFAULT_VERSION;
+    }
+
+    /**
+     * 读取公开版本接口（GET /version）刷新页脚版本号。
+     * /version 是免鉴权的公开接口，401 也不该把页面判成会话失效，所以不走 api()，
+     * 直接独立 fetch（全文件第 2 处 fetch 调用点，同样带 credentials + cache: no-store）。
+     * 全链兜底：非 2xx / res.ok 为假 / json 解析失败 / body 为空 / Version 缺失、null、
+     * 非字符串、格式非法 / 时间戳不足 8 位 / 网络拒绝 / fetch 同步抛错或返回非 Promise
+     * → 一律静默保持兜底版本号 v1.0.0，不写日志、不弹错、不触发会话失效、不阻断面板其它加载。
+     */
+    function loadVersion() {
+        /* 先复位为兜底版本号：避免重试 / 换数据源时残留上一次的旧值。 */
+        showVersion(DEFAULT_VERSION);
+        /* 整条链包 try：window.fetch 同步抛错也不能从 boot() 冒出未捕获异常。 */
+        try {
+            fetch("/version", {
+                method: "GET",
+                credentials: "same-origin",
+                cache: "no-store"
+            }).then(function (res) {
+                if (!res || !res.ok) return null;
+                return res.json().catch(function () { return null; });
+            }).then(function (body) {
+                showVersion(body ? shortVersion(body.Version) : "");
+            }).catch(function () {
+                /* 网络异常 / 链上抛错：回落到兜底版本号 */
+                showVersion(DEFAULT_VERSION);
+            });
+        } catch (e) {
+            /* 同步抛错 / 返回非 Promise：回落到兜底版本号，不影响面板其它加载 */
+            showVersion(DEFAULT_VERSION);
+        }
     }
 
     /* ------------------------------ 数据渲染 ------------------------------ */
@@ -1846,6 +1915,7 @@
         log("订阅控制台已加载", "info");
         renderData();
         loadInitial();
+        loadVersion();
     }
 
     if (document.readyState === "loading") {

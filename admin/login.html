@@ -266,10 +266,79 @@
         });
     }
 
+    /* ------------------------------ 页脚版本号 ------------------------------ */
+
+    /* 兜底版本号：/version 拿不到合法版本号时统一显示它。
+       这是为向下兼容（旧部署未更新版本号输出路径）准备的兜底策略，
+       与页脚节点里的静态初始文本保持一致。 */
+    var DEFAULT_VERSION = "v1.0.0";
+
+    /**
+     * 把三段式版本串（形如 "1.0.20261227160310"）压缩成可展示的短版本号：
+     * 前两段原样保留，第三段（时间戳）只取前 8 位数字，前面加 v。
+     * 例："1.0.20261227160310" -> "v1.0.20261227"。
+     * @param {*} raw 接口返回的 Version 值（期望是字符串）
+     * @returns {string} 合法时返回形如 "v1.0.20261227" 的文本；类型不对 / 格式不符 / 时间戳不足 8 位时返回空串
+     */
+    function shortVersion(raw) {
+        if (typeof raw !== "string") return "";
+        var parts = /^(\d+)\.(\d+)\.(\d+)$/.exec(raw);
+        if (!parts) return "";
+        var build = parts[3];
+        if (build.length < 8) return "";
+        return "v" + parts[1] + "." + parts[2] + "." + build.slice(0, 8);
+    }
+
+    /**
+     * 写入页脚版本号文本节点：只写版本号本身（textContent），空值回落到兜底版本号。
+     * 版本号锚点里现在是「图标 + 版本文本」，所以只能写内层 #foot-version-text，
+     * 写锚点本身会把图标冲掉；若该节点缺失则回落到锚点本身，保证版本号仍然可见。
+     * @param {string} text 已校验的展示文本（短版本号或兜底值）
+     */
+    function showVersion(text) {
+        var node = document.getElementById("foot-version-text") || document.getElementById("foot-version");
+        if (node) node.textContent = text || DEFAULT_VERSION;
+    }
+
+    /**
+     * 读取公开版本接口（GET /version）刷新页脚版本号节点。
+     * 只写版本号本身（textContent），不附加任何标签文字；
+     * 拿到合法版本号时显示压缩后的短版本号（如 1.0.20261227160310 -> v1.0.20261227），
+     * 其余一切情况（非 2xx / res.ok 为假 / json 解析失败 / body 为空 /
+     * Version 缺失、null、非字符串、格式非法 / 时间戳不足 8 位 / 网络拒绝 /
+     * 同步抛错）统一显示兜底版本号 v1.0.0，不抛未捕获异常、不影响登录与统计加载。
+     */
+    function loadVersion() {
+        /* 先复位为兜底版本号：即使页面静态文本已经是它，也避免未来复用本函数
+           （重试 / 换数据源）时残留上一次的旧值。 */
+        showVersion(DEFAULT_VERSION);
+        if (!request) return;
+        /* 整个请求链包 try：window.fetch 同步抛错时也不能从 boot() 冒出未捕获异常。 */
+        try {
+            request("/version", {
+                method: "GET",
+                credentials: "same-origin",
+                cache: "no-store"
+            }).then(function (res) {
+                if (!res || !res.ok) return null;
+                return res.json().catch(function () { return null; });
+            }).then(function (body) {
+                showVersion(body ? shortVersion(body.Version) : "");
+            }).catch(function () {
+                /* 网络异常：回落到兜底版本号 */
+                showVersion(DEFAULT_VERSION);
+            });
+        } catch (e) {
+            /* 同步抛错：回落到兜底版本号，不影响登录与统计加载 */
+            showVersion(DEFAULT_VERSION);
+        }
+    }
+
     function boot() {
         initTheme();
         initLogin();
         loadNodeStats();
+        loadVersion();
     }
 
     if (document.readyState === "loading") {
@@ -1153,36 +1222,94 @@ html[data-theme="dark"] .theme-toggle .icon-moon {
     line-height: 1.5;
 }
 
+/* 行盒统一钉在 22px：与 .foot-links 里的 .foot-tg（22×22 点击面）同高，
+   左右两簇的盒高与中心线才对得上，细线文字不会显得比按钮矮一截。 */
 .foot-lock {
     display: inline-flex;
     align-items: center;
     gap: 5px;
+    min-height: 22px;
 }
 
+/* 盾牌是线框图标（ink 约占 viewBox 的 88%，含 1.8 描边），14px 时可见高度约 12.3px，
+   与 TG 实心圆、版本号标签的可见 ink 高度大致齐平。 */
 .foot-lock .icon {
+    width: 14px;
+    height: 14px;
+}
+
+/* 页脚右侧两项：TG 技术交流群图标（左） + 版本号（右，点它直达 GitHub 项目地址）。
+   都按链接语义写样式：默认沿用页脚的弱化色、无下划线；hover / 键盘聚焦时提升到
+   正文色反馈（聚焦外轮廓由全局 :focus-visible 规则统一提供）。
+   TG 图标只有图形没有文字，所以额外给一层淡背景的紧凑点击面，与版本号同高不突兀。
+   页脚两个子项（访问提示 + .foot-links）靠 .auth-panel-foot 的 justify-content:
+   space-between 分列左右，故这里不需要 margin-right: auto；窄屏下列排
+   （flex-direction: column + align-items: flex-start）时 .foot-links 仍横向排列靠左。 */
+.foot-links {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px 14px;
+    min-height: 22px;
+}
+
+.foot-tg,
+.foot-version {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 22px;
+    color: var(--faint);
+    text-decoration: none;
+    transition: color 0.15s ease, background 0.15s ease;
+}
+
+.foot-tg {
+    width: 22px;
+    height: 22px;
+    flex: none;
+    justify-content: center;
+    border-radius: 6px;
+}
+
+.foot-tg:hover,
+.foot-tg:focus-visible {
+    color: var(--ink);
+    background: var(--surface-2);
+}
+
+/* TG 官方 mark 是铺满 24×24 viewBox 的实心圆：13px 渲染出来 ink 就是 13px。
+   同为实心时视觉重量大于同尺寸线框，所以取 13px（比线框图标略小），
+   22px 点击面里上下留白约 4.5px，鼠标热区不变。 */
+.foot-tg .icon {
     width: 13px;
     height: 13px;
 }
 
-.foot-link {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    color: var(--muted);
+.foot-version {
     font-weight: 600;
-    text-decoration: none;
-    transition: color 0.15s ease;
 }
 
-.foot-link:hover {
+.foot-version:hover,
+.foot-version:focus-visible {
     color: var(--ink);
     text-decoration: underline;
     text-underline-offset: 3px;
 }
 
-.foot-link .icon {
-    width: 14px;
-    height: 14px;
+/* 版本号标签是线框图标，ink 只占 viewBox 约 8 成（含描边），
+   15px 时可见高度约 12.2px，与 TG 圆徽标、盾牌齐平。 */
+.foot-version .icon {
+    width: 15px;
+    height: 15px;
+}
+
+/* 版本号文本：等宽字体 + 等宽数字，避免 /version 回填前后数字宽度抖动 */
+.foot-version-text {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
 }
 
 /* ----------------------------------------------------------------------------
@@ -1453,6 +1580,8 @@ html[data-theme="dark"] .theme-toggle .icon-moon {
     <symbol id="i-github" viewBox="0 0 24 24"><path d="M12 .8C5.7.8.6 5.9.6 12.2c0 5 3.3 9.3 7.8 10.8.6.1.8-.2.8-.6v-2.1c-3.2.7-3.9-1.4-3.9-1.4-.5-1.3-1.3-1.7-1.3-1.7-1-.7.1-.7.1-.7 1.1.1 1.7 1.2 1.7 1.2 1 1.7 2.7 1.2 3.3.9.1-.7.4-1.2.7-1.5-2.5-.3-5.2-1.3-5.2-5.6 0-1.2.4-2.2 1.1-3-.1-.3-.5-1.4.1-3 0 0 1-.3 3.2 1.2a11 11 0 0 1 5.8 0c2.2-1.5 3.2-1.2 3.2-1.2.6 1.6.2 2.7.1 3 .7.8 1.1 1.8 1.1 3 0 4.3-2.7 5.3-5.2 5.6.4.4.8 1.1.8 2.2v3.2c0 .3.2.7.8.6a11.4 11.4 0 0 0 7.8-10.8C23.4 5.9 18.3.8 12 .8z"/></symbol>
     <symbol id="i-alert-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.2"/><path d="M12 16.3h.01"/></symbol>
     <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 21.5s7.8-3.6 7.8-9.8V5.2L12 2.2 4.2 5.2v6.5c0 6.2 7.8 9.8 7.8 9.8z"/><path d="m8.7 11.9 2.3 2.3 4.4-4.6"/></symbol>
+    <symbol id="i-telegram" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z"/></symbol>
+    <symbol id="i-version" viewBox="0 0 24 24"><path d="M12.4 3.2A2 2 0 0 0 11 2.6H4.4a1.9 1.9 0 0 0-1.9 1.9v6.6a1.9 1.9 0 0 0 .55 1.34l8.05 8.05a2.2 2.2 0 0 0 3.12 0l6.28-6.28a2.2 2.2 0 0 0 0-3.12z"/><circle cx="7.6" cy="7.6" r="1.6"/></symbol>
 </svg>
 
 <div class="auth-page">
@@ -1617,10 +1746,15 @@ html[data-theme="dark"] .theme-toggle .icon-moon {
                     <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>
                     仅限管理员访问
                 </span>
-                <a class="foot-link" href="https://github.com/CMToolbox/Warp.yaml" target="_blank" rel="noopener noreferrer">
-                    <svg class="icon icon-fill" aria-hidden="true"><use href="#i-github"></use></svg>
-                    <span>项目源码</span>
-                </a>
+                <div class="foot-links">
+                    <a class="foot-tg" href="https://t.me/CMLiussss" target="_blank" rel="noopener noreferrer" aria-label="CM 技术交流群" title="CM 技术交流群">
+                        <svg class="icon icon-fill" aria-hidden="true"><use href="#i-telegram"></use></svg>
+                    </a>
+                    <a class="foot-version" id="foot-version" href="https://github.com/CMToolbox/Warp.yaml" target="_blank" rel="noopener noreferrer" title="GitHub 项目地址">
+                        <svg class="icon" aria-hidden="true"><use href="#i-version"></use></svg>
+                        <span class="foot-version-text" id="foot-version-text">v1.0.0</span>
+                    </a>
+                </div>
             </footer>
         </section>
 

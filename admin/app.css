@@ -1679,11 +1679,14 @@ html[data-theme="dark"] .theme-toggle .icon-moon {
     line-height: 1.5;
 }
 
+/* 行盒统一钉在 22px：与 .foot-links 里的 .foot-tg（22×22 点击面）同高，
+   左侧品牌信息与右侧图标簇的盒高、中心线才对得上。 */
 .foot-brand {
     display: inline-flex;
     align-items: center;
     flex-wrap: wrap;
     gap: 6px 10px;
+    min-height: 22px;
 }
 
 .foot-links {
@@ -1691,27 +1694,69 @@ html[data-theme="dark"] .theme-toggle .icon-moon {
     align-items: center;
     flex-wrap: wrap;
     gap: 10px 14px;
+    min-height: 22px;
 }
 
-.foot-link {
+/* 页脚右侧两项：TG 技术交流群图标（左） + 版本号（右，点它直达 GitHub 项目地址）。
+   都按链接语义写样式：默认沿用页脚的弱化色、无下划线；hover / 键盘聚焦时给出
+   正文色反馈（聚焦外轮廓由全局 :focus-visible 规则统一提供）。
+   TG 图标只有图形没有文字，所以额外给一层淡背景的紧凑点击面，与版本号同高不突兀。 */
+.foot-tg,
+.foot-version {
     display: inline-flex;
     align-items: center;
     gap: 5px;
+    min-height: 22px;
     color: var(--muted);
-    font-weight: 600;
     text-decoration: none;
-    transition: color 0.15s ease;
+    transition: color 0.15s ease, background 0.15s ease;
 }
 
-.foot-link:hover {
+.foot-tg {
+    width: 22px;
+    height: 22px;
+    flex: none;
+    justify-content: center;
+    border-radius: 6px;
+}
+
+.foot-tg:hover,
+.foot-tg:focus-visible {
+    color: var(--ink);
+    background: var(--surface-2);
+}
+
+/* TG 官方 mark 是铺满 24×24 viewBox 的实心圆：13px 渲染出来 ink 就是 13px。
+   实心图形视觉重量大于同尺寸线框，故取 13px（比线框图标略小），22px 点击面不变。 */
+.foot-tg .icon {
+    width: 13px;
+    height: 13px;
+}
+
+.foot-version {
+    font-weight: 600;
+}
+
+.foot-version:hover,
+.foot-version:focus-visible {
     color: var(--ink);
     text-decoration: underline;
     text-underline-offset: 3px;
 }
 
-.foot-link .icon {
-    width: 14px;
-    height: 14px;
+/* 版本号标签是线框图标，ink 只占 viewBox 约 8 成（含描边），
+   15px 时可见高度约 12.2px，与 TG 圆徽标齐平。 */
+.foot-version .icon {
+    width: 15px;
+    height: 15px;
+}
+
+/* 版本号文本：等宽字体 + 等宽数字，避免 /version 回填前后数字宽度抖动 */
+.foot-version-text {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
 }
 
 /* ----------------------------------------------------------------------------
