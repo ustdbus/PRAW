@@ -1,4 +1,4 @@
-const Version = '1.0', Build = '2026-12-27 16:03:10';
+const Version = '1.0', Build = '2026-12-29 03:42:23';
 /* =============================================================================
  * WARP订阅管理面板 — WARP -> mihomo 订阅生成（Cloudflare Workers / Pages 单文件后端）
  *
@@ -9,8 +9,9 @@ const Version = '1.0', Build = '2026-12-27 16:03:10';
  *   3. 订阅 token 与管理员会话标记解耦：/sub?token=... 只要 token 对就出配置，
  *      因此 token 可以单独重置（旧链接立即失效）。token 记录 auth:subToken 每次直读 KV、
  *      不进 KV 内存缓存，所以重置后其它 isolate 不会继续按旧值放行（见第 3.1 节）。
- *   4. 注册 WARP 凭证：每次随机打乱注册入口的尝试顺序，
- *      先试第一个入口，失败就换另一个；入口内部再走版本降级链，全程 fetch 直连。
+ *   4. 注册 WARP 凭证：注册入口在线优先、本地兜底（超时或校验失败回退本地），
+ *      每轮注册前随机打乱当次入口顺序，先试第一个入口，失败就换另一个；
+ *      入口内部再走版本降级链，全程 fetch 直连。
  *      入口地址属内部实现细节，任何错误文案、注释与日志都不得暴露。
  *
  * 环境绑定
@@ -20,8 +21,8 @@ const Version = '1.0', Build = '2026-12-27 16:03:10';
  *   KV_CACHE_TTL     可选，KV 内存缓存 TTL（单位：秒，默认 300 即 5 分钟，上限同样为 300）；
  *                    配置值超出上限会被截断为 300 秒；0 或负数关闭缓存，非法值回退默认，
  *                    读写全部直连 KV（见第 3.1 节）。缓存只覆盖 WARP 凭证
- *                    （warp:wg:v1 / warp:masque:v1）；订阅 token（auth:subToken）与
- *                    VPN Gate 库存（vpngate:pool:v2）任何情况下都直读 KV
+ *                    （warp:wg:v1 / warp:masque:v1）；订阅 token（auth:subToken）、
+ *                    VPN Gate 库存（vpngate:pool:v2）与链式节点（chain:nodes:v1）任何情况下都直读 KV
  *
  * 路由
  *   GET  /                    登录页（反代 raw，失败回退内置页）
@@ -32,6 +33,10 @@ const Version = '1.0', Build = '2026-12-27 16:03:10';
  *   POST /api/subtoken/reset  重置订阅 token
  *   POST /api/reg             注册 WARP 凭证
  *   GET  /api/keys            导出完整凭证（含私钥，仅管理员）
+ *   POST /api/check           验证一个链式代理（socks5 / http / https）的出口 IP 与可用性
+ *   GET  /api/chain           列出全部链式落地节点
+ *   POST /api/chain           添加链式落地节点（携带有效 verifyToken 免重复验证，否则一律由后端重新验证后写入 KV）
+ *   DELETE /api/chain?id=...  删除指定 id 的链式落地节点
  *   GET  /sub?token=...       订阅配置（按 UA 分流：UA 含 shadowrocket 返回小火箭订阅，
  *                             其余返回 mihomo YAML；YAML 会附带 VPN Gate OpenVPN 落地节点，见第 8.2 节；
  *                             来源 IP 为 IPv6 时额外追加各协议 ipv6s 字段的补充节点（端口复用 ports），否则保持 IPv4 输出不变）
@@ -46,16 +51,24 @@ const Version = '1.0', Build = '2026-12-27 16:03:10';
 const DEFAULT_RAW_BASE =
     "https://raw.githubusercontent.com/CMToolbox/Warp.yaml/refs/heads/main/admin";
 
-// 注册入口：路径前缀与 api.cloudflareclient.com 上的版本路径一一对应。
-// 每次注册 API 调用都会先随机打乱这些入口的顺序（见 regProxyOrder），
-// 第一个入口失败就换另一个，起到分流与容错的作用。
-// 注意：这里是内部实现细节，不得出现在响应文案、注释或文档里。
+// 本地兜底注册入口：路径前缀与 api.cloudflareclient.com 上的版本路径一一对应。
+// 在线列表拉取成功且校验通过时优先使用在线入口；拉取失败 / 超时 / 校验不通过时回退到这里。
+// 每次注册 API 调用前都会随机打乱当次入口顺序（见 regProxyOrder），
+// 第一个入口失败就换下一个，起到分流与容错的作用。
+// 注意：入口地址属内部实现细节，不得出现在响应文案、注释或日志里。
 const REG_PROXIES = [
     "https://api-cloudflareclient-com.cmliussss.net",
     "https://api-cloudflareclient-com.cmliussss.com",
     "https://g-api-cloudflareclient-com.090227.xyz",
     "https://f-api-cloudflareclient-com.090227.xyz",
 ];
+
+// 在线注册入口列表地址与拉取 / 缓存策略：
+// 成功缓存 5 分钟，超时 4 秒，失败冷却 1 分钟；失败时一律回退本地 REG_PROXIES（不沿用旧在线缓存）。
+const REG_PROXIES_ONLINE_URL = "https://raw.githubusercontent.com/cmliu/cmliu/refs/heads/main/json/warp-reg-proxies.json";
+const REG_PROXIES_ONLINE_TIMEOUT_MS = 4000;
+const REG_PROXIES_ONLINE_TTL_MS = 5 * 60 * 1000;
+const REG_PROXIES_FAIL_COOLDOWN_MS = 60 * 1000;
 
 // 注册端点降级链：path 与 ver（CF-Client-Version）必须严格对应，否则直接被拒。
 // 每个注册入口内部按此顺序依次尝试，一个入口的全部版本都失败后才换下一个入口。
@@ -86,6 +99,9 @@ const KV_SUB_TOKEN = "auth:subToken";
 // v2：KV 键沿用 v2；节点展示名升级为「<国旗> <中文国名>-<住宅/机房>-<n>」（国旗与国名间有一个空格，如 🇯🇵 日本-住宅-1），
 // 旧 key（VPNGate-CC-n 命名）不再读取；v2 库存里的旧名（JP住宅-1）读入时自动迁移成新展示名
 const KV_VPNGATE = "vpngate:pool:v2";
+// 链式落地节点列表（手工添加 / CM 代理池添加），JSON 数组，元素结构见第 12 节；
+// 每次读取都直读 KV（不进 KV 内存缓存），写入后立即生效。
+const KV_CHAIN = "chain:nodes:v1";
 
 const COOKIE_NAME = "warp_auth";
 const COOKIE_MAX_AGE = 2592000;          // 30 天
@@ -731,9 +747,9 @@ function buildSec1(seed32, point65) {
 }
 
 async function newMasqueKeyPair() {
-    const kp = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
-    const spki = new Uint8Array(await crypto.subtle.exportKey("spki", kp.publicKey)); // 91B PKIX
-    const jwk = await crypto.subtle.exportKey("jwk", kp.privateKey);                  // d = 32B base64url
+    const kp = /** @type {CryptoKeyPair} */ (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]));
+    const spki = new Uint8Array(/** @type {ArrayBuffer} */ (await crypto.subtle.exportKey("spki", kp.publicKey))); // 91B PKIX
+    const jwk = /** @type {{ d: string }} */ (await crypto.subtle.exportKey("jwk", kp.privateKey));                  // d = 32B base64url
     const seed = b64url(jwk.d);
     const point65 = spki.slice(spki.length - 65);                                     // 04 || X || Y
     return { sec1B64: b64(buildSec1(seed, point65)), spkiB64: b64(spki) };
@@ -785,13 +801,107 @@ function isRateLimited(status, bodyText) {
     return status === 429 || /error code:\s*1015/i.test(bodyText || "");
 }
 
+// 在线入口缓存状态（isolate 级内存）：初始值安全，模块顶层不发起任何请求。
+let regProxiesOnlineCache = null;       // { list: string[], expiresAt: number } | null
+let regProxiesOnlineInflight = null;    // Promise<string[]> | null：单飞去重，保证 resolve 为可用数组
+let regProxiesOnlineRetryAfter = 0;     // 失败冷却截止时间戳（ms）
+
+/**
+ * 严格校验并归一化在线注册入口数组。
+ * 规则：必须是非空数组；每项为字符串且可解析为 http:/https: URL（不含 query/hash）；
+ * 去首尾空白、去末尾 `/`、去重；任一元素非法或结果为空即整组判无效，返回 []。
+ * @param {unknown} raw 上游 JSON 解析结果
+ * @returns {string[]} 归一化后的合法 base 列表，或 [] 表示无效
+ */
+function normalizeRegProxyList(raw) {
+    if (!Array.isArray(raw) || raw.length === 0) return [];
+    const out = [];
+    for (const item of raw) {
+        if (typeof item !== "string") return [];
+        const s = item.trim();
+        if (!s) return [];
+        let u = null;
+        try {
+            u = new URL(s);
+        } catch {
+            return [];
+        }
+        if (u.protocol !== "http:" && u.protocol !== "https:") return [];
+        if (!u.hostname || u.search || u.hash || u.username || u.password) return [];
+        const base = s.replace(/\/+$/, "");
+        if (!base) return [];
+        if (!out.includes(base)) out.push(base);
+    }
+    return out.length > 0 ? out : [];
+}
+
+/**
+ * 拉取在线注册入口列表（HTTP GET + AbortController 超时）。
+ * 任何异常 / 超时 / 非 2xx / JSON 解析失败 / 校验失败都返回 null，绝不向外抛错，也不写日志。
+ * @returns {Promise<string[]|null>} 合法非空列表，或 null 表示本次拉取失败
+ */
+async function fetchOnlineRegProxies() {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+        try { controller.abort(); } catch { /* 忽略 */ }
+    }, REG_PROXIES_ONLINE_TIMEOUT_MS);
+    try {
+        const res = await fetch(REG_PROXIES_ONLINE_URL, {
+            method: "GET",
+            headers: { Accept: "application/json" },
+            signal: controller.signal,
+        });
+        if (!res || !res.ok) return null;
+        const data = await res.json();
+        const list = normalizeRegProxyList(data);
+        return list.length > 0 ? list : null;
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/**
+ * 获取本轮注册可用的候选入口（在线优先、本地兜底）。
+ * - 成功缓存 TTL 内直接复用，不重复请求；
+ * - 缓存过期或未命中时单飞拉取（并发共享同一个 Promise）；
+ * - 拉取失败（含过期刷新失败）立即回退本地 REG_PROXIES，不沿用旧在线缓存，并进入失败冷却；
+ * - 冷却期内直接返回本地 REG_PROXIES，不访问上游。
+ * @returns {Promise<string[]>} 入口 base 数组副本
+ */
+async function loadRegProxies() {
+    const now = Date.now();
+    if (regProxiesOnlineCache && regProxiesOnlineCache.expiresAt > now) {
+        return regProxiesOnlineCache.list.slice();
+    }
+    if (regProxiesOnlineInflight) return regProxiesOnlineInflight;
+    if (regProxiesOnlineRetryAfter > now) return REG_PROXIES.slice();
+
+    regProxiesOnlineInflight = (async () => {
+        const list = await fetchOnlineRegProxies();
+        const doneAt = Date.now();
+        if (list && list.length > 0) {
+            regProxiesOnlineCache = { list, expiresAt: doneAt + REG_PROXIES_ONLINE_TTL_MS };
+            return list.slice();
+        }
+        regProxiesOnlineCache = null;
+        regProxiesOnlineRetryAfter = doneAt + REG_PROXIES_FAIL_COOLDOWN_MS;
+        return REG_PROXIES.slice();
+    })().catch(() => REG_PROXIES.slice()).finally(() => {
+        regProxiesOnlineInflight = null;
+    });
+    return regProxiesOnlineInflight;
+}
+
 /**
  * 打乱注册入口的尝试顺序（Fisher-Yates，随机源用 crypto.getRandomValues）。
  * 每次注册 API 调用前都调用一次，避免请求总是先落在同一个入口上。
- * @returns {string[]} 入口 base 地址数组（新数组，不改动 REG_PROXIES）
+ * @param {string[]} [sources] 候选入口数组，默认本地 REG_PROXIES
+ * @returns {string[]} 入口 base 地址数组（新数组，不改动传入数组与 REG_PROXIES）
  */
-function regProxyOrder() {
-    const out = REG_PROXIES.slice();
+function regProxyOrder(sources = REG_PROXIES) {
+    const out = sources.slice();
     const rand = crypto.getRandomValues(new Uint32Array(out.length));
     for (let i = out.length - 1; i > 0; i--) {
         const j = rand[i] % (i + 1);
@@ -804,7 +914,8 @@ function regProxyOrder() {
 
 /**
  * 完成一次 WARP API 调用（fetch 直连注册入口）。
- * 尝试顺序：先随机打乱入口顺序 -> 入口内按 REG_ENDPOINTS 版本降级链依次尝试
+ * 尝试顺序：每轮注册先获取有效入口列表（在线优先、本地兜底）并随机打乱
+ * -> 入口内按 REG_ENDPOINTS 版本降级链依次尝试
  * -> 一个入口全部失败后换另一个入口 -> 全部失败则抛 RegError。
  *
  * 失败时只抛出中性文案（不含入口地址 / 路径 / 上游响应），
@@ -817,7 +928,9 @@ function regProxyOrder() {
  * @returns {Promise<object>} 上游 JSON
  */
 async function regCall(path, method, body, token, stats) {
-    const entries = regProxyOrder();
+    // 每轮注册只拉取/读取一次入口列表，绝不放进下面的入口或版本重试循环里
+    const sources = await loadRegProxies();
+    const entries = regProxyOrder(sources);
     let attempts = 0;          // 总尝试次数（仅计数，不保留任何尝试明细）
     let rateLimited = false;   // 是否出现过限流响应（决定上层 HTTP 状态码）
 
@@ -1314,7 +1427,7 @@ const IPS_JSON_TIMEOUT_MS = 3000;
 const IPS_JSON_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
 // mihomo 订阅模板：直接编辑下方 YAML 即可
-//（__PROXIES__ / __NODE_NAMES__ / __VPNGATE_PROXIES__ / __LANDING_PROXIES__
+//（__PROXIES__ / __CHAIN_PROXIES__ / __NODE_NAMES__ / __VPNGATE_PROXIES__ / __LANDING_PROXIES__
 //  由 renderMihomoConfig 按行替换，注释行不参与替换）。
 const MIHOMO_TEMPLATE = `
 # ============================================================================
@@ -1335,19 +1448,22 @@ const MIHOMO_TEMPLATE = `
 #   组名以 emoji 开头便于在客户端里一眼区分用途（组名含 emoji 与空格，YAML 里一律双引号）。
 #   节点名含连字符与下划线（如 MASQUE_H2-1），流式列表里一律保持双引号（生成器已用 JSON.stringify 输出）。
 #
-# 占位符（只有这四个，名字固定，请勿新增第五个；按行替换，注释行不参与替换）：
+# 占位符（只有这五个，名字固定，请勿新增第六个；按行替换，注释行不参与替换）：
 #   __PROXIES__     位于 proxies: 之下，独占一行（保留 2 空格缩进）。
 #                   生成时被替换为节点列表项，每项以 "- " 开头、整体缩进 2 空格。
 #   __NODE_NAMES__  位于 proxy-groups 各分组的 proxies: 流式列表内（🚀 节点选择 / ⚡ 自动选择 各出现一次）。
 #                   生成时被替换为 "节点A", "节点B" 形式的逗号分隔带引号列表。
-#   __VPNGATE_PROXIES__  位于 proxies: 之下（__PROXIES__ 行之后），独占一行（保留 2 空格缩进）。
+#   __CHAIN_PROXIES__    位于 proxies: 之下（__PROXIES__ 行之后），独占一行（保留 2 空格缩进）。
+#                   生成时被替换为链式落地节点（socks5 / http / https）列表项；无节点时整行删除。
+#   __VPNGATE_PROXIES__  位于 proxies: 之下（__CHAIN_PROXIES__ 行之后），独占一行（保留 2 空格缩进）。
 #                   生成时被替换为 VPN Gate OpenVPN 落地节点列表项；无可用节点时整行删除。
 #   __LANDING_PROXIES__  位于「🏠 落地选择」分组的 proxies: 行（独占该行的值位置）。
-#                   生成时被替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "🇦🇺 澳大利亚-住宅-1", "🇯🇵 日本-住宅-1", ...]。
+#                   生成时被替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", 链式节点..., "🇦🇺 澳大利亚-住宅-1", ...]。
 #                   首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果）。
-#                   其余成员先排序再添加：国家代码 ASCII 升序 → 住宅优先于机房 → 序号数值升序
+#                   链式节点按 KV 数组顺序（默认添加顺序，可在管理面板拖拽调整）排在 VPN Gate 节点之前；
+#                   VPN Gate 成员先排序再添加：国家代码 ASCII 升序 → 住宅优先于机房 → 序号数值升序
 #                   （故 🇯🇵 日本-住宅-2 排在 🇯🇵 日本-住宅-10 前、🇯🇵 日本-住宅-* 全部排在 🇯🇵 日本-机房-* 前）。
-#                   排序只作用于本分组，proxies: 里的落地节点定义顺序（库存 + 上游合并顺序）不变。
+#                   排序只作用于 VPN Gate 部分，proxies: 里的节点定义顺序不变。
 #
 # 校验（生成后必做，替换后的成品文件）：
 #   mihomo -t -f ./warp.yaml
@@ -1478,10 +1594,12 @@ sniffer:
 
 # ---------------------------------------------------------------------------
 # 6. proxies（占位符：生成时整行替换为节点列表，每项 2 空格缩进 + "- " 开头）
+#    __CHAIN_PROXIES__ 行 = 链式落地节点（socks5 / http / https，无节点时整行删除）
 #    __VPNGATE_PROXIES__ 行 = VPN Gate OpenVPN 落地节点（无可用节点时整行删除）
 # ---------------------------------------------------------------------------
 proxies:
   __PROXIES__
+  __CHAIN_PROXIES__
   __VPNGATE_PROXIES__
 
 # ---------------------------------------------------------------------------
@@ -1718,7 +1836,7 @@ function explicitPortOf(entry) {
         if (first === -1 || first !== last || first <= 0) return 0;
         return normalizePort(text.slice(first + 1));
     }
-    if (entry && typeof entry === "object") return normalizePort(entry.port);
+    if (entry && typeof entry === "object") return normalizePort(/** @type {{port?: unknown}} */ (entry).port);
     return 0;
 }
 
@@ -1770,7 +1888,7 @@ function normalizeIpv6s(value) {
  */
 function pickRemoteEndpoints(data) {
     if (!isPlainObject(data)) return null;
-    const picked = {};
+    const picked = /** @type {Record<string, {ips: unknown[], ports: unknown[], ipv6s?: unknown[]}>} */ ({});
     let count = 0;
     for (const key of Object.keys(data)) {
         if (!IPS_JSON_KEY_RE.test(key)) continue;
@@ -1778,7 +1896,7 @@ function pickRemoteEndpoints(data) {
         if (!isPlainObject(block)) continue;
         if (!Array.isArray(block.ips) || block.ips.length === 0) continue;
         if (!Array.isArray(block.ports) || block.ports.length === 0) continue;
-        const item = { ips: block.ips.slice() };
+        const item = /** @type {{ips: unknown[], ports: unknown[], ipv6s?: unknown[]}} */ ({ ips: block.ips.slice() });
         const ipv6s = normalizeIpv6s(block.ipv6s);
         if (ipv6s) item.ipv6s = ipv6s;
         item.ports = block.ports.slice();
@@ -1801,7 +1919,7 @@ function pickRemoteEndpoints(data) {
  * @returns {Promise<Record<string, {ips: unknown[], ports: unknown[]}>|null>} 合法远程配置块，或 null
  */
 async function fetchRemoteEndpoints(env, ua = "") {
-    const headers = {};
+    const headers = /** @type {Record<string, string>} */ ({});
     if (typeof ua === "string" && ua) headers["User-Agent"] = ua;
     const controller = new AbortController();
     const timer = setTimeout(() => {
@@ -1857,7 +1975,7 @@ async function resolveEndpoints(env, ua = "") {
  * 该协议没有单独配置块时，MASQUE 系列再回落到老的共享键 MASQUE（向下兼容）。
  * @param {string} protocol 协议标签（PROTOCOL_*）
  * @param {object} [endpoints] 端点配置（缺省用内置 CFG.endpoints；可为在线拉取的合并结果）
- * @returns {{ips?: unknown[], ports?: unknown[]}|null} 端点配置块，缺失时 null
+ * @returns {{ips?: unknown[], ports?: unknown[], ipv6s?: unknown[]}|null} 端点配置块，缺失时 null
  */
 function endpointConfig(protocol, endpoints = CFG.endpoints) {
     const all = isPlainObject(endpoints) ? endpoints : {};
@@ -2182,7 +2300,7 @@ function expandEndpointEntries(rawIps, rawPorts, fallback, { ipv6 = false } = {}
             continue;
         }
         for (const port of ports) {
-            list.push(parseEndpoint({ ip: resolvedIp, port }, fallback.port, fallback));
+            list.push(parseEndpoint({ ip: resolvedIp, port: /** @type {string|number} */ (port) }, fallback.port, fallback));
         }
     }
     return list;
@@ -2391,9 +2509,11 @@ function GetAmneziaWG(dev, endpoint, name = PROTOCOL_AWG) {
  * 生成一个 MASQUE 节点（network 决定 quic → H3 / h2 → H2）。
  *
  * @param {object} dev MASQUE 设备记录（KV warp:masque:v1，含 publicKey）
- * @param {string|{ip?: string, port?: number|string}|null} [endpoint]
+ * @param {string|{ip?: string, port?: number|string}|null|undefined} endpoint
  *        连接端点："ip" / "ip:port" / {ip, port}；省略时用 dev.serverV4 || 162.159.198.2，
  *        端口缺失/非法时回退 CFG.masquePort || 443（不再取 dev.ports[0]）。
+ * ip / ipv6 输出裸地址（不带掩码，缺省回退 172.16.0.2），与 GetAmneziaWG 的裸 IP 写法一致。
+ *
  * @param {string} name 节点名
  * @param {"quic"|"h2"} network 传输网络
  * @returns {string} YAML 列表项文本（首字符为 "\n"）
@@ -2403,7 +2523,11 @@ function masqueNode(dev, endpoint, name, network) {
     const protocol = network === "h2" ? PROTOCOL_H2 : PROTOCOL_H3;
     const fallback = defaultEndpoint(protocol, dev);
     const target = parseEndpoint(endpoint, fallback.port, fallback);
-    const v6 = CFG.enableIpv6 && dev.addressV6 ? `\n    ipv6: ${withMask(dev.addressV6, "/128")}` : "";
+    // ip / ipv6 去掉掩码输出裸地址：mihomo 对无 "/" 的 ip / ipv6 会自动补 /32 / /128，
+    // 最终前缀解析不变，同时兼容按裸 IP 校验 ip 字段的客户端（如 iOS Karing，issue #32）
+    const ip = String(dev.addressV4 || "").split("/")[0].trim() || "172.16.0.2";
+    const ipv6 = CFG.enableIpv6 && dev.addressV6 ? String(dev.addressV6).split("/")[0].trim() : "";
+    const v6 = ipv6 ? `\n    ipv6: ${ipv6}` : "";
     return `
   - name: ${JSON.stringify(String(name))}
     type: masque
@@ -2413,7 +2537,7 @@ function masqueNode(dev, endpoint, name, network) {
     sni: ${随机SNI域名()}
     private-key: "${dev.privateKey}"
     public-key: "${dev.publicKey}"${v6}
-    ip: ${withMask(dev.addressV4, "/32")}
+    ip: ${ip}
     congestion-controller: bbr
     ip-stack:
       mode: auto
@@ -2595,45 +2719,75 @@ function compareVpnGateNames(a, b) {
 
 /**
  * 把「🏠 落地选择」分组的成员列表渲染成流式列表（`["🚀 节点选择"]` 或
- * `["🚀 节点选择", "🇦🇺 澳大利亚-住宅-1", "🇯🇵 日本-住宅-1", ...]`）。
+ * `["🚀 节点选择", "我的落地-1", "🇦🇺 澳大利亚-住宅-1", "🇯🇵 日本-住宅-1", ...]`）。
  * 首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果，行为等价于「不套落地」）；
- * 其余成员先排序再添加（见 compareVpnGateNames：国家代码升序 → 住宅优先于机房 → 序号数值升序），
- * 避免多国节点交错、序号跳跃；空名（null / undefined / ""）照旧跳过；不修改传入数组。
- * 所有项（含首项）统一 JSON.stringify：组名含 emoji 与空格，带双引号才能被 YAML 正确解析。
- * @param {string[]} vpnGateNames 落地节点名列表（按 proxies 里的定义顺序传入，此处排序只影响本分组）
+ * 其后依次是链式落地节点名（保持传入顺序 = KV 数组顺序，默认添加顺序、可在面板拖拽调整，不排序）与 VPN Gate 落地节点名
+ * （先排序再添加：国家代码升序 → 住宅优先于机房 → 序号数值升序，见 compareVpnGateNames），
+ * 避免多国节点交错、序号跳跃；空名（null / undefined / ""）照旧跳过；重复名只保留第一个；
+ * 不修改传入数组。所有项（含首项）统一 JSON.stringify：组名含 emoji 与空格，带双引号才能被 YAML 正确解析。
+ * @param {string[]} vpnGateNames VPN Gate 落地节点名列表（按 proxies 里的定义顺序传入，此处排序只影响本分组）
+ * @param {string[]} [chainNames] 链式落地节点名列表（按当前节点顺序传入，保持原顺序）
  * @returns {string} 带方括号的流式列表文本；非数组/空数组时返回 `["🚀 节点选择"]`
  */
-function renderLandingProxies(vpnGateNames) {
+function renderLandingProxies(vpnGateNames, chainNames = []) {
     const names = Array.isArray(vpnGateNames) ? vpnGateNames : [];
     // 复制（map 产生新数组）后再 filter + sort：绝不原地修改调用方传入的数组
     const sorted = names
         .map(normalizeVpnGateName)
         .filter((text) => text !== "")
         .sort(compareVpnGateNames);
+    const chain = Array.isArray(chainNames) ? chainNames : [];
     const items = [JSON.stringify("🚀 节点选择")];
+    const seen = new Set(["🚀 节点选择"]);
+    for (const raw of chain) {
+        const text = normalizeVpnGateName(raw);
+        if (text === "" || seen.has(text)) continue;
+        seen.add(text);
+        items.push(JSON.stringify(text));
+    }
     for (const text of sorted) {
+        if (seen.has(text)) continue;
+        seen.add(text);
         items.push(JSON.stringify(text));
     }
     return `[${items.join(", ")}]`;
 }
 
 /**
+ * 把占位行对应的节点块归一化成可直接插入 lines 的文本：
+ * 去掉尾部空白与最前面的换行（每块节点文本自带前导 "\n"；插入前会额外补 1 个空行）。
+ * @param {unknown} block 节点块文本
+ * @returns {string} 归一化后的块文本；空值返回空串
+ */
+function normalizeProxyBlock(block) {
+    return (block === null || block === undefined ? "" : String(block))
+        .trimEnd()
+        .replace(/^\n/, "");
+}
+
+/**
  * 按 MIHOMO_TEMPLATE 头部注释的占位符约定，把模板 + 节点数据渲染成最终订阅。
  * 按行处理并跳过注释行：模板头注释里写着占位符名本身，全局 replaceAll 会污染注释。
  *
- * 四个占位符（缺省参数保证旧调用方行为不变）：
+ * 五个占位符（缺省参数保证旧调用方行为不变）：
  *   - __PROXIES__          独占行，整体替换为 proxies 块；
+ *   - __CHAIN_PROXIES__    独占行，有链式落地节点则替换为节点块（其前补 1 个空行，与 WARP 节点块
+ *                          的分块风格一致），无则整行删除（不留空行）；
  *   - __VPNGATE_PROXIES__  独占行，有落地节点则替换为节点块（其前补 1 个空行，与 WARP 节点块
  *                          的分块风格一致），无则整行删除（不留空行）；
  *   - __NODE_NAMES__       行内替换为全部 WARP 节点名（🚀 节点选择 / ⚡ 自动选择 两组各一次）；
- *   - __LANDING_PROXIES__  行内替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "🇦🇺 澳大利亚-住宅-1", "🇯🇵 日本-住宅-1", ...]；
- *                          首项固定「🚀 节点选择」，其余节点先排序再添加
- *                          （国家代码升序 → 住宅优先于机房 → 序号数值升序，见 compareVpnGateNames）。
+ *   - __LANDING_PROXIES__  行内替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", 链式节点..., "🇦🇺 澳大利亚-住宅-1", ...]；
+ *                          首项固定「🚀 节点选择」，其后是链式节点（保持传入顺序）与 VPN Gate 节点
+ *                          （先按国家代码升序 → 住宅优先于机房 → 序号数值升序排序，见 compareVpnGateNames）。
  *
  * @param {string} template MIHOMO_TEMPLATE 原文
- * @param {{proxies: string, nodeNames: string[], vpnGateProxies?: string, vpnGateNames?: string[]}} data
+ * @param {{proxies: string, nodeNames: string[], vpnGateProxies?: string, vpnGateNames?: string[],
+ *          chainProxies?: string, chainNames?: string[]}} data
  *        proxies: 节点块文本，首字符为 "\n"（"\n  - name: ..."）；
  *        nodeNames: 平铺的节点名列表，注入 __NODE_NAMES__；
+ *        chainProxies: 链式落地节点块文本（首字符为 "\n"，相邻节点块之间以 1 个空行分隔），
+ *                      省略/空串时删除占位行；
+ *        chainNames: 链式落地节点名列表（按当前节点顺序），注入 __LANDING_PROXIES__；
  *        vpnGateProxies: VPN Gate 节点块文本（首字符为 "\n"，相邻节点块之间以 1 个空行分隔），
  *                        省略/空串时删除占位行；
  *        vpnGateNames: VPN Gate 节点名列表（按 proxies 定义顺序传入），注入 __LANDING_PROXIES__；
@@ -2641,13 +2795,19 @@ function renderLandingProxies(vpnGateNames) {
  *                        首项固定为「🚀 节点选择」；传入数组不会被原地修改
  * @returns {string} 可被 mihomo 直接加载的完整 YAML
  */
-function renderMihomoConfig(template, { proxies, nodeNames, vpnGateProxies = "", vpnGateNames = [] }) {
+function renderMihomoConfig(template, {
+    proxies,
+    nodeNames,
+    vpnGateProxies = "",
+    vpnGateNames = [],
+    chainProxies = "",
+    chainNames = [],
+}) {
     if (!proxies || !proxies.trim()) throw new Error("proxies block is empty");
     const names = renderNodeNames(nodeNames);
-    const landing = renderLandingProxies(vpnGateNames);
-    const gateBlock = (vpnGateProxies === null || vpnGateProxies === undefined ? "" : String(vpnGateProxies))
-        .trimEnd()
-        .replace(/^\n/, "");
+    const landing = renderLandingProxies(vpnGateNames, chainNames);
+    const gateBlock = normalizeProxyBlock(vpnGateProxies);
+    const chainBlock = normalizeProxyBlock(chainProxies);
     const lines = [];
     for (const line of String(template).split("\n")) {
         if (/^\s*#/.test(line)) {
@@ -2658,9 +2818,18 @@ function renderMihomoConfig(template, { proxies, nodeNames, vpnGateProxies = "",
             lines.push(proxies.trimEnd().replace(/^\n/, ""));
             continue;
         }
+        if (line.trim() === "__CHAIN_PROXIES__") {
+            // 无链式节点时不输出该行（整行删除，不留下缩进空行）
+            // 有链式节点时先补一个空行：与 WARP 节点块之间的分块风格保持一致（恰好 1 个空行）
+            if (chainBlock) {
+                lines.push("");
+                lines.push(chainBlock);
+            }
+            continue;
+        }
         if (line.trim() === "__VPNGATE_PROXIES__") {
             // 无落地节点时不输出该行（整行删除，不留下缩进空行）
-            // 有落地节点时先补一个空行：与 WARP 节点块之间的分块风格保持一致（恰好 1 个空行）
+            // 有落地节点时先补一个空行：与 WARP（或链式）节点块之间的分块风格保持一致（恰好 1 个空行）
             if (gateBlock) {
                 lines.push("");
                 lines.push(gateBlock);
@@ -2681,27 +2850,43 @@ function renderMihomoConfig(template, { proxies, nodeNames, vpnGateProxies = "",
 
 /**
  * 生成最终订阅 YAML：按端点配置交叉展开生成全部 WARP 节点，填充策略组与节点名，
- * 并把已选点的 VPN Gate OpenVPN 落地节点（带 name）拼进 proxies 与「🏠 落地选择」分组。
- * 节点块排版：WARP 块之间、落地节点块之间、以及最后一个 WARP 块与首个落地节点块之间，
+ * 并把链式落地节点（socks5 / http / https）与已选点的 VPN Gate OpenVPN 落地节点（带 name）
+ * 拼进 proxies 与「🏠 落地选择」分组。
+ * 节点块排版：WARP 块之间、链式块之间、落地节点块之间，以及相邻两类节点块之间，
  * 均以恰好 1 个空行分隔（空行对 YAML 合法，便于人眼分辨相邻节点块）。
  * @param {object} wg AmneziaWG 设备记录
  * @param {object} masque MASQUE 设备记录
  * @param {object[]} [vpnGateNodes] 已选点的 VPN Gate 节点数组（元素含 name 与渲染所需字段）；
- *        省略/空数组时「🏠 落地选择」只有 ["🚀 节点选择"]（不套落地），输出为 WARP 节点 + 3 个分组；
+ *        省略/空数组时「🏠 落地选择」不含 VPN Gate 成员，输出为 WARP 节点 + 3 个分组；
  *        数组顺序 = proxies: 里的落地节点定义顺序（库存 + 上游合并顺序），此处不做排序；
  *        「🏠 落地选择」成员列表另由 renderLandingProxies 排序（国家代码升序 → 住宅优先于机房 →
  *        序号数值升序，首项固定「🚀 节点选择」），两者顺序可以不同
  * @param {object} [endpoints] 端点配置（缺省用内置 CFG.endpoints；可为在线拉取后的合并结果）
  * @param {boolean} [includeIpv6] 是否为 IPv6 来源请求（为 true 时追加各协议 ipv6s 补充节点）
+ * @param {object[]} [chainNodes] 链式落地节点数组（按当前节点顺序传入，直接决定 proxies 与
+ *        「🏠 落地选择」里的相对顺序）；省略/空数组时输出与改动前保持等价
  * @returns {string} 可被 mihomo 直接加载的完整 YAML（确定性输出，无时间戳）
  */
-function 生成完整配置(wg, masque, vpnGateNodes = [], endpoints = CFG.endpoints, includeIpv6 = false) {
+function 生成完整配置(wg, masque, vpnGateNodes = [], endpoints = CFG.endpoints, includeIpv6 = false, chainNodes = []) {
     const { proxies, nodeNames } = 生成proxies(wg, masque, endpoints, includeIpv6);
     const gate = Array.isArray(vpnGateNodes) ? vpnGateNodes : [];
     // 每个落地节点块自带前导 "\n"；用 "\n" 连接后相邻两块之间恰好是 1 个空行
     const vpnGateProxies = gate.map(renderVpnGateProxy).join("\n");
     const vpnGateNames = gate.map((node) => String(node.name));
-    return renderMihomoConfig(MIHOMO_TEMPLATE, { proxies, nodeNames, vpnGateProxies, vpnGateNames });
+    // 链式节点同样先归一化（挡 KV 脏数据），无效节点整条丢弃，不影响整份订阅
+    const chain = Array.isArray(chainNodes)
+        ? chainNodes.map(normalizeChainNode).filter((node) => node !== null)
+        : [];
+    const chainProxies = chain.map(renderChainProxy).join("\n");
+    const chainNames = chain.map((node) => String(node.name));
+    return renderMihomoConfig(MIHOMO_TEMPLATE, {
+        proxies,
+        nodeNames,
+        vpnGateProxies,
+        vpnGateNames,
+        chainProxies,
+        chainNames,
+    });
 }
 
 /* ---------------------------------------------------------------------------
@@ -3115,7 +3300,7 @@ function pickVpnGateTlsBlock(blocks) {
  */
 function parseOpenVpnProfile(text) {
     const lines = String(text === null || text === undefined ? "" : text).replace(/\r/g, "").split("\n");
-    const blocks = {};
+    const blocks = /** @type {Record<string, string[]>} */ ({});
     for (const tag of VPNGATE_INLINE_TAGS) blocks[tag] = [];
 
     let openTag = "";
@@ -3471,14 +3656,14 @@ function buildVpnGatePool(csvText) {
  * @returns {boolean}
  */
 function isValidVpnGateNode(node) {
-    if (!node || typeof node !== "object") return false;
-    if (typeof node.name !== "string" || !node.name) return false;
+    if (!node || typeof node !== "object") return false; const rec = /** @type {Record<string, any>} */ (node); // 仅类型层面收窄为可索引对象，运行时判定不变
+    if (typeof rec.name !== "string" || !rec.name) return false;
     // 当前展示命名（带空格）或旧版纯代码命名（迁移兼容），两者都不匹配才丢弃
-    if (!VPNGATE_NAME_RE.test(node.name) && !VPNGATE_LEGACY_NAME_RE.test(node.name)) return false;
-    if (typeof node.host !== "string" || !node.host) return false;
-    if (!Number.isInteger(node.port) || node.port < PORT_MIN || node.port > PORT_MAX) return false;
+    if (!VPNGATE_NAME_RE.test(rec.name) && !VPNGATE_LEGACY_NAME_RE.test(rec.name)) return false;
+    if (typeof rec.host !== "string" || !rec.host) return false;
+    if (!Number.isInteger(rec.port) || rec.port < PORT_MIN || rec.port > PORT_MAX) return false;
     for (const field of ["ca", "cert", "key"]) {
-        if (typeof node[field] !== "string" || !node[field]) return false;
+        if (typeof rec[field] !== "string" || !rec[field]) return false;
     }
     return true;
 }
@@ -3717,7 +3902,7 @@ function summarizeVpnGateNodeStats(nodes) {
         if (ma.rank !== mb.rank) return ma.rank < mb.rank ? -1 : 1;
         return a < b ? -1 : a > b ? 1 : 0;
     });
-    const stats = {};
+    const stats = /** @type {Record<string, number>} */ ({});
     for (const group of ordered) {
         stats[group] = counts.get(group);
     }
@@ -4542,14 +4727,16 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
             const endpoints = await resolveEndpoints(env, ua);
             body = 生成Shadowrocket订阅(wg, masque, endpoints, includeIpv6);
         } else {
-            // YAML 订阅：并行取 VPN Gate 落地节点（库存 + 上游最新版合并）与在线端点配置。
-            // 两者都永不抛错：落地节点为空时「🏠 落地选择」只剩 ["🚀 节点选择"]；
-            // resolveEndpoints 失败时回退内置 CFG.endpoints。订阅照常 200。
-            const [vpnGateNodes, endpoints] = await Promise.all([
+            // YAML 订阅：并行取 VPN Gate 落地节点（库存 + 上游最新版合并）、在线端点配置与
+            // 链式落地节点（直读 KV）。三者都永不抛错：落地节点为空时「🏠 落地选择」只剩
+            // ["🚀 节点选择"]；resolveEndpoints 失败时回退内置 CFG.endpoints；链式节点读失败
+            // 按空列表处理。订阅照常 200。
+            const [vpnGateNodes, endpoints, chainNodes] = await Promise.all([
                 loadVPNGatePool(env),
                 resolveEndpoints(env, ua),
+                readChainNodes(env),
             ]);
-            body = 生成完整配置(wg, masque, vpnGateNodes, endpoints, includeIpv6);
+            body = 生成完整配置(wg, masque, vpnGateNodes, endpoints, includeIpv6, chainNodes);
         }
     } catch {
         // 凭证损坏同样不给提示，避免暴露内部状态
@@ -4592,7 +4779,2611 @@ async function handleStats(env, method = "GET", ua = "") {
 }
 
 /* ============================================================================
- * 12. 路由总入口
+ * 12. 链式代理落地节点（链式管理）
+ *
+ * 数据模型（KV chain:nodes:v1，JSON 数组，每次直读直写、不进内存缓存）：
+ *   {id, name, protocol("socks5"|"http"|"https"), host, port(1..65535),
+ *    username, password, source("custom"|"cm"), createdAt}
+ *   - username/password 要么都填、要么都空（只填一个直接拒绝）；
+ *   - 节点名全局唯一，且不得与保留名 / WARP 节点名 / VPN Gate 落地节点名形态冲突；
+ *   - 同一 protocol + host + port + username 的代理只允许添加一次；
+ *   - host 为 IPv6 时统一存**规范化形态**（见 normalizeChainHost：小写、去前导零、零段压缩），
+ *     去重与验证凭据都按同一形态比较；读 KV 时 normalizeChainNode 会顺带把历史非规范写法归一；
+ *   - 添加前必须通过代理可用性验证（经代理 CONNECT www.iplocate.io:443 后查询出口信息），
+ *     或携带由 /api/check 签发且仍在有效期内的验证凭据（verifyToken，见 12.2）；
+ *     source 只影响命名，不再决定是否跳过验证。
+ * 订阅渲染：YAML 分支里渲染为 mihomo socks5 / http 节点（https => http + tls + skip-cert-verify +
+ *   alpn: ["http/1.1"]，强制只协商 HTTP/1.1 以防客户端回落到 h2），
+ *   均带 dialer-proxy: "🚀 节点选择"；按 KV 数组顺序（默认添加顺序，PATCH /api/chain 可重排）排在
+ *   VPN Gate 节点之前进入「🏠 落地选择」分组。
+ *   小火箭订阅不含链式节点。
+ * ========================================================================== */
+
+const CHAIN_PROTOCOLS = ["socks5", "http", "https"];
+const CHAIN_SOURCE_CUSTOM = "custom";
+const CHAIN_SOURCE_CM = "cm";
+const CHAIN_DIALER_PROXY = "🚀 节点选择";
+/** 节点名最大长度（防止异常超长名称把订阅撑爆）。 */
+const CHAIN_NAME_MAX_LEN = 120;
+/** 校验 / 连接常量（沿用 demo/check socks5.js 的取值）。 */
+const CHAIN_CHECK_TIMEOUT_MS = 12000;
+const CHAIN_CONNECT_TIMEOUT_MS = 9999;
+const CHAIN_READ_TIMEOUT_MS = 8000;
+const CHAIN_MAX_RESPONSE_BYTES = 96 * 1024;
+const CHAIN_CHECK_TARGET_HOST = "www.iplocate.io";
+const CHAIN_CHECK_TARGET_PORT = 443;
+/** mihomo 内置策略组 / 保留名称（链式节点不得与之重名）。 */
+const CHAIN_RESERVED_NAMES = new Set([
+    "🚀 节点选择",
+    "⚡ 自动选择",
+    "🏠 落地选择",
+    "DIRECT",
+    "REJECT",
+    "GLOBAL",
+    "PASS",
+]);
+
+/** 正则元字符转义（只用于固定协议标签构造正则，天然安全）。 */
+function escapeRegExpText(text) {
+    return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** WARP 节点名形态：<协议标签>-<序号>（uniqueNodeName 冲突时还会追加 -2 / -3 ...）。 */
+const CHAIN_WARP_NAME_RE = new RegExp(
+    "^(?:" + [PROTOCOL_AWG, PROTOCOL_H2, PROTOCOL_H3].map(escapeRegExpText).join("|") + ")(?:-\\d+)+$"
+);
+
+/** VPN Gate 落地节点名形态：以 -住宅-<n> / -机房-<n> 结尾。 */
+const CHAIN_VPNGATE_NAME_RE = /-(?:住宅|机房)-\d+$/;
+
+/**
+ * 解析协议字段：统一小写并限定 socks5 / http / https。
+ * @param {unknown} value 原始值
+ * @returns {string} 合法协议，或空串表示非法
+ */
+function parseChainProtocol(value) {
+    const text = typeof value === "string" ? value.trim().toLowerCase() : "";
+    return CHAIN_PROTOCOLS.includes(text) ? text : "";
+}
+
+/**
+ * 解析端口：只接受 1..65535 的整数（number 或纯数字字符串），其余返回 0。
+ * @param {unknown} value 原始值
+ * @returns {number} 合法端口，或 0 表示非法
+ */
+function parseChainPort(value) {
+    if (typeof value === "number") {
+        return Number.isInteger(value) && value >= PORT_MIN && value <= PORT_MAX ? value : 0;
+    }
+    if (typeof value === "string") {
+        const text = value.trim();
+        if (!/^\d{1,5}$/.test(text)) return 0;
+        const port = Number(text);
+        return port >= PORT_MIN && port <= PORT_MAX ? port : 0;
+    }
+    return 0;
+}
+
+/**
+ * 归一化代理主机：去首尾空白、去 IPv6 方括号；只允许域名 / IPv4 / IPv6 字面量，拒绝空白与符号注入。
+ * IPv6 统一返回**规范化形态**（小写、去前导零、最长零段压缩为 `::`，如 `2001:0DB8:0:0:0:0:0:1` → `2001:db8::1`、
+ * `0:0:0:0:0:0:0:1` → `::1`），因此同一地址的不同写法会落到同一个字符串上，去重（`chainProxyKey`）与
+ * 验证凭据（`chainVerifySigningString`）都按同一形态比较，无法再用等价写法绕过。
+ * 读 KV 时 `normalizeChainNode` 复用本函数，历史遗留的非规范写法会被顺带归一。
+ * 域名与 IPv4 原样返回（**不**套 URL 解析，避免域名被改写）。
+ * @param {unknown} value 原始值
+ * @returns {string} 归一化后的主机（IPv6 为规范形态），或空串表示非法
+ */
+function normalizeChainHost(value) {
+    if (typeof value !== "string") return "";
+    let host = value.trim();
+    if (!host) return "";
+    if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1).trim();
+    if (!host || host.length > 253) return "";
+    if (!/^[A-Za-z0-9._:\-]+$/.test(host)) return "";
+    if (host.includes(":")) {
+        // IPv6 必须能被解析（非法字面量直接拒绝），并取解析器给出的规范形态
+        let canonical = "";
+        try {
+            const parsed = new URL(`http://[${host}]/`);
+            const name = parsed.hostname;
+            canonical = name.startsWith("[") && name.endsWith("]") ? name.slice(1, -1) : name;
+        } catch {
+            return "";
+        }
+        if (!canonical) return "";
+        host = canonical;
+    }
+    return host;
+}
+
+/**
+ * 归一化用户名 / 密码：要么都填、要么都空；用户名会 trim，密码保持原样（仅做长度保护）。
+ * @param {unknown} usernameRaw 用户名原值
+ * @param {unknown} passwordRaw 密码原值
+ * @returns {{ok: boolean, username?: string, password?: string, error?: string}}
+ */
+function normalizeChainCredentials(usernameRaw, passwordRaw) {
+    const username = typeof usernameRaw === "string" ? usernameRaw.trim() : "";
+    const password = typeof passwordRaw === "string" ? passwordRaw : "";
+    if ((username.length > 0) !== (password.length > 0)) {
+        return { ok: false, error: "用户名与密码必须同时填写或同时留空" };
+    }
+    if (username.length > 255 || password.length > 255) {
+        return { ok: false, error: "用户名或密码过长" };
+    }
+    return { ok: true, username, password };
+}
+
+/**
+ * 校验 /api/check 请求体里的代理字段。
+ * @param {unknown} payload 请求体
+ * @returns {{ok: boolean, proxy?: {protocol: string, host: string, port: number, username: string, password: string}, error?: string}}
+ */
+function parseChainProxyFields(payload) {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+        return { ok: false, error: "请求体必须是 JSON 对象" };
+    }
+    const protocol = parseChainProtocol(payload.protocol);
+    if (!protocol) return { ok: false, error: "protocol 必须是 socks5 / http / https 之一" };
+    const host = normalizeChainHost(payload.host);
+    if (!host) return { ok: false, error: "host 不能为空，且必须是合法的 IP 或域名" };
+    const port = parseChainPort(payload.port);
+    if (!port) return { ok: false, error: "port 必须是 1–65535 的整数" };
+    const creds = normalizeChainCredentials(payload.username, payload.password);
+    if (!creds.ok) return { ok: false, error: creds.error || "用户名或密码非法" };
+    return {
+        ok: true,
+        proxy: { protocol, host, port, username: creds.username || "", password: creds.password || "" },
+    };
+}
+
+/**
+ * 校验 POST /api/chain 请求体（在 parseChainProxyFields 基础上加 source 与名称规则）。
+ * source 只影响命名（custom 用 name、cm 用 baseName 自动编号），不影响是否执行添加前验证；
+ * 请求体里的 verifyToken 不在此校验，由 handleChainAdd 单独判定。
+ * @param {unknown} payload 请求体
+ * @returns {{ok: boolean, source?: string,
+ *            proxy?: {protocol: string, host: string, port: number, username: string, password: string},
+ *            input?: Record<string, any>, error?: string}}
+ */
+function parseChainAddPayload(payload) {
+    const base = parseChainProxyFields(payload);
+    if (!base.ok) return base;
+    const source = typeof payload.source === "string" ? payload.source.trim().toLowerCase() : "";
+    if (source !== CHAIN_SOURCE_CUSTOM && source !== CHAIN_SOURCE_CM) {
+        return { ok: false, error: "source 必须是 custom 或 cm" };
+    }
+    if (source === CHAIN_SOURCE_CUSTOM) {
+        const rawName = typeof payload.name === "string" ? payload.name : "";
+        const name = rawName.trim();
+        if (!name) return { ok: false, error: "节点名称不能为空" };
+        if (name.length > CHAIN_NAME_MAX_LEN) {
+            return { ok: false, error: `节点名称不能超过 ${CHAIN_NAME_MAX_LEN} 个字符` };
+        }
+        if (/[\u0000-\u001f\u007f]/.test(name)) {
+            return { ok: false, error: "节点名称不能包含换行或控制字符" };
+        }
+        return { ok: true, source, proxy: base.proxy, input: { ...base.proxy, name } };
+    }
+    const rawBaseName = typeof payload.baseName === "string" ? payload.baseName : "";
+    const baseName = rawBaseName.trim();
+    if (!baseName) return { ok: false, error: "baseName 不能为空" };
+    if (/[\u0000-\u001f\u007f]/.test(baseName)) {
+        return { ok: false, error: "baseName 不能包含换行或控制字符" };
+    }
+    if (baseName.length > CHAIN_NAME_MAX_LEN) {
+        return { ok: false, error: `baseName 不能超过 ${CHAIN_NAME_MAX_LEN} 个字符` };
+    }
+    return { ok: true, source, proxy: base.proxy, input: { ...base.proxy, baseName } };
+}
+
+/**
+ * 仅按命名形态判断冲突（不看现有节点列表）：保留名 / WARP 节点名 / VPN Gate 节点名。
+ * @param {string} name 节点名（已 trim）
+ * @returns {string} 冲突原因；无冲突返回空串
+ */
+function chainNameShapeConflict(name) {
+    const text = typeof name === "string" ? name.trim() : "";
+    if (!text) return "节点名称不能为空";
+    if (CHAIN_RESERVED_NAMES.has(text)) return `节点名称与 mihomo 保留名「${text}」冲突`;
+    if (text === PROTOCOL_AWG || text === PROTOCOL_H2 || text === PROTOCOL_H3 || CHAIN_WARP_NAME_RE.test(text)) {
+        return "节点名称与 WARP 节点命名规则冲突（不得为 <协议>-<序号> 形态）";
+    }
+    if (CHAIN_VPNGATE_NAME_RE.test(text)) {
+        return "节点名称与 VPN Gate 落地节点命名规则冲突（不得以 -住宅-序号 / -机房-序号 结尾）";
+    }
+    return "";
+}
+
+/**
+ * 判断一个节点名能否添加到当前链式节点列表：形态冲突或与现有节点重名都拒绝。
+ * @param {string} name 待检查名称
+ * @param {object[]} nodes 现有链式节点列表
+ * @returns {string} 冲突原因；可用返回空串
+ */
+function chainNameConflictReason(name, nodes) {
+    const text = typeof name === "string" ? name.trim() : "";
+    const shape = chainNameShapeConflict(text);
+    if (shape) return shape;
+    const list = Array.isArray(nodes) ? nodes : [];
+    for (const node of list) {
+        if (node && typeof node.name === "string" && node.name === text) {
+            return `节点名称「${text}」已存在`;
+        }
+    }
+    return "";
+}
+
+/**
+ * 为 CM 代理池的自动命名计算下一个可用序号名：<baseName>-<n>。
+ * 规则：扫描所有现有链式节点里形如 `<baseName>-<正整数>` 的名字取最大序号 +1；
+ * 没有同前缀节点从 -1 开始；空洞不复用（有 -1、-3 时新增 -4）；
+ * 同名无后缀不占序号，但最终名字不得与任何已有节点名 / 保留命名冲突（冲突则继续递增）。
+ * 用字符串前缀比较而非动态拼接未转义正则，baseName 含 emoji / 中文 / 连字符都安全。
+ * @param {object[]} nodes 现有链式节点列表
+ * @param {string} baseName 基础名（如 "🇺🇸 美国-HTTP"）
+ * @returns {string} 可用节点名；无法分配时返回空串
+ */
+function nextChainNodeName(nodes, baseName) {
+    const base = typeof baseName === "string" ? baseName.trim() : "";
+    if (!base) return "";
+    const list = Array.isArray(nodes) ? nodes : [];
+    const prefix = `${base}-`;
+    let max = 0;
+    for (const node of list) {
+        const name = node && typeof node.name === "string" ? node.name : "";
+        if (!name.startsWith(prefix)) continue;
+        const rest = name.slice(prefix.length);
+        if (!/^[1-9]\d*$/.test(rest)) continue;
+        const num = Number(rest);
+        if (Number.isFinite(num) && num > max) max = num;
+    }
+    let seq = max + 1;
+    for (let attempt = 0; attempt < 1000; attempt += 1, seq += 1) {
+        const candidate = `${base}-${seq}`;
+        if (candidate.length > CHAIN_NAME_MAX_LEN) return "";
+        if (!chainNameConflictReason(candidate, list)) return candidate;
+    }
+    return "";
+}
+
+/**
+ * 链式代理去重键：protocol + host(小写) + port + username。
+ * @param {{protocol?: string, host?: string, port?: number, username?: string}} proxy 代理字段
+ * @returns {string} 去重键
+ */
+function chainProxyKey(proxy) {
+    const protocol = String(proxy && proxy.protocol ? proxy.protocol : "").trim().toLowerCase();
+    const host = String(proxy && proxy.host ? proxy.host : "").trim().toLowerCase();
+    const port = Number(proxy && proxy.port ? proxy.port : 0);
+    const username = String(proxy && proxy.username ? proxy.username : "");
+    return `${protocol}|${host}|${port}|${username}`;
+}
+
+/**
+ * 在现有链式节点里查找同 protocol + host + port + username 的节点。
+ * @param {object[]} nodes 现有链式节点列表
+ * @param {{protocol: string, host: string, port: number, username: string}} proxy 待查代理
+ * @returns {object|null} 命中的节点，或 null
+ */
+function findDuplicateChainNode(nodes, proxy) {
+    const list = Array.isArray(nodes) ? nodes : [];
+    const key = chainProxyKey(proxy);
+    for (const node of list) {
+        if (chainProxyKey(node) === key) return node;
+    }
+    return null;
+}
+
+/**
+ * 把 KV / 请求里的原始对象归一化成链式节点；非法字段返回 null（读 KV 时用于丢弃脏数据）。
+ * @param {unknown} raw 原始对象
+ * @returns {{id: string, name: string, protocol: string, host: string, port: number,
+ *            username: string, password: string, source: string, createdAt: number}|null}
+ */
+function normalizeChainNode(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const rec = /** @type {Record<string, any>} */ (raw);
+    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    const name = typeof rec.name === "string" ? rec.name.trim() : "";
+    const protocol = parseChainProtocol(rec.protocol);
+    const host = normalizeChainHost(rec.host);
+    const port = parseChainPort(rec.port);
+    if (!id || !name || !protocol || !host || !port) return null;
+    if (name.length > CHAIN_NAME_MAX_LEN) return null;
+    const creds = normalizeChainCredentials(rec.username, rec.password);
+    if (!creds.ok) return null;
+    const source = rec.source === CHAIN_SOURCE_CM ? CHAIN_SOURCE_CM : CHAIN_SOURCE_CUSTOM;
+    const createdAt = typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) && rec.createdAt > 0
+        ? rec.createdAt
+        : 0;
+    return {
+        id,
+        name,
+        protocol,
+        host,
+        port,
+        username: creds.username || "",
+        password: creds.password || "",
+        source,
+        createdAt,
+    };
+}
+
+/** 生成链式节点 id（crypto.randomUUID 优先，运行环境不支持时回退随机 hex）。 */
+function newChainNodeId() {
+    try {
+        if (typeof crypto !== "undefined" && crypto && typeof crypto.randomUUID === "function") {
+            return crypto.randomUUID();
+        }
+    } catch {
+        /* 回退随机 hex */
+    }
+    const bytes = randomBytes(16);
+    let hex = "";
+    for (let i = 0; i < bytes.length; i += 1) hex += bytes[i].toString(16).padStart(2, "0");
+    return `chain-${hex}`;
+}
+
+/**
+ * 直读链式节点列表（KV chain:nodes:v1，不走内存缓存）。
+ * KV 缺失 / JSON 损坏 / 读失败 / 非数组一律返回 []；数组内非法节点逐条丢弃。
+ * @param {object} env Worker 环境
+ * @returns {Promise<object[]>} 链式节点数组（KV 数组顺序，默认添加顺序，可由 PATCH /api/chain 重排）
+ */
+async function readChainNodes(env) {
+    if (!env || !env.KV) return [];
+    let raw = null;
+    try {
+        raw = await env.KV.get(KV_CHAIN);
+    } catch {
+        return [];
+    }
+    if (!raw) return [];
+    let parsed = null;
+    try {
+        parsed = JSON.parse(raw);
+    } catch {
+        return [];
+    }
+    if (!Array.isArray(parsed)) return [];
+    const out = [];
+    for (const item of parsed) {
+        const node = normalizeChainNode(item);
+        if (node) out.push(node);
+    }
+    return out;
+}
+
+/**
+ * 写路径专用：读取链式节点列表并严格区分「KV 读失败 / 数据损坏」与「空列表」。
+ * 只读路径（GET /api/chain、/sub 渲染）继续用容错的 readChainNodes；写路径（添加 / 删除 / 重排）
+ * 绝不能把读失败或损坏的 KV 当成空数组回写，否则会覆盖 / 清空存量节点。
+ * 规则：键不存在 → {ok:true, nodes:[]}；KV.get 抛错 → {ok:false}；JSON 非法 / 非数组 → {ok:false}；
+ * 数组内存在无法通过 normalizeChainNode 的条目 → {ok:false}（拒绝写入：若像只读路径那样静默过滤，
+ * 后续整表回写会把损坏条目永久删掉，与「数据损坏时拒绝写入」的约定相悖）。
+ * @param {object} env Worker 环境
+ * @returns {Promise<{ok: boolean, nodes?: object[], error?: string}>}
+ */
+async function loadChainNodesForWrite(env) {
+    if (!env || !env.KV) return { ok: false, error: "未绑定 KV 命名空间" };
+    let raw = null;
+    try {
+        raw = await env.KV.get(KV_CHAIN);
+    } catch {
+        return { ok: false, error: "读取链式节点失败，请稍后重试" };
+    }
+    if (raw === null || raw === undefined) return { ok: true, nodes: [] };
+    let parsed = null;
+    try {
+        parsed = JSON.parse(raw);
+    } catch {
+        return { ok: false, error: "链式节点数据已损坏（JSON 无法解析），已拒绝写入以免覆盖存量" };
+    }
+    if (!Array.isArray(parsed)) {
+        return { ok: false, error: "链式节点数据格式非法（不是数组），已拒绝写入以免覆盖存量" };
+    }
+    const nodes = [];
+    for (let i = 0; i < parsed.length; i += 1) {
+        const node = normalizeChainNode(parsed[i]);
+        if (!node) {
+            return {
+                ok: false,
+                error: `链式节点数据存在损坏条目（第 ${i + 1} 条），已拒绝写入以免丢失存量；请先在 KV 中修复 ${KV_CHAIN}`,
+            };
+        }
+        nodes.push(node);
+    }
+    return { ok: true, nodes };
+}
+
+/**
+ * 直写链式节点列表到 KV（不进内存缓存，写后立即生效）。
+ * @param {object} env Worker 环境
+ * @param {object[]} nodes 链式节点数组
+ * @returns {Promise<boolean>} 是否写入成功
+ */
+async function writeChainNodes(env, nodes) {
+    try {
+        await env.KV.put(KV_CHAIN, JSON.stringify(Array.isArray(nodes) ? nodes : []));
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * isolate 级写互斥：把「读列表 → 计算名称 / 查重 → 写 KV」串成 Promise 链，
+ * 避免同一 isolate 内并发添加时出现重名或后写覆盖先写。不同 isolate 之间的并发
+ * 仍由 KV 最终一致语义兜底（单管理员低频操作，可接受）。
+ *
+ * 注意：链式写路径是「直读整表 → 修改 → 整表写回」，队列只保证**同一 isolate 内**串行；
+ * 不同 isolate 的并发写存在极低概率互相覆盖（后写覆盖先写）。单管理员低频操作下可接受，
+ * 若需要强一致需改用 Durable Object 或按节点分键存储。
+ * @template T
+ * @param {() => Promise<T>} fn 临界区逻辑
+ * @returns {Promise<T>}
+ */
+let chainWriteQueue = Promise.resolve();
+function withChainLock(fn) {
+    const run = chainWriteQueue.then(fn, fn);
+    chainWriteQueue = run.then(() => undefined, () => undefined);
+    return run;
+}
+
+/* ---------------------------------------------------------------------------
+ * 12.0 验证凭据（verifyToken）
+ *
+ * 目的：让「面板里刚刚验证通过」的条目在添加时免于重复发一次 12 秒的代理验证，
+ *       但**不能**让客户端凭一个字段就跳过验证（source 完全由客户端控制）。
+ * 做法：/api/check 验证成功时用 ADMIN 派生密钥签发一个短期凭据，绑定
+ *       协议 | 地址 | 端口 | 用户名 | 密码 与过期时间；POST /api/chain 携带该凭据且
+ *       校验通过（未过期、未超长、签名匹配）才免验证，否则一律由后端重新验证。
+ * ------------------------------------------------------------------------- */
+
+/** 验证凭据有效期（15 分钟）。 */
+const CHAIN_VERIFY_TOKEN_TTL_MS = 15 * 60 * 1000;
+/** 签名域标签（与其它用途的 HMAC 隔离）。 */
+const CHAIN_VERIFY_SIGN_DOMAIN = "chain-verify-v1";
+
+/**
+ * 由 ADMIN 派生验证凭据的 HMAC-SHA256 密钥。
+ * @param {object} env Worker 环境（需含 ADMIN）
+ * @returns {Promise<CryptoKey|null>} 密钥；env / ADMIN 缺失或派生失败时返回 null
+ */
+async function chainVerifyKey(env) {
+    if (!env || env.ADMIN === undefined || env.ADMIN === null || String(env.ADMIN) === "") return null;
+    try {
+        return await crypto.subtle.importKey(
+            "raw",
+            te.encode("chain-verify|" + String(env.ADMIN)),
+            { name: "HMAC", hash: "SHA-256" },
+            false,
+            ["sign"],
+        );
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * 验证凭据的签名原文：域标签与各字段组成 JSON 数组后序列化。
+ * 用 JSON 数组而非 `|` 拼接：用户名 / 密码允许包含任意字符（含 `|`），拼接会产生歧义——
+ * 例如 username="a|b", password="c" 与 username="a", password="b|c" 会拼出同一串；
+ * JSON.stringify 对字符串做转义并保留字段边界，不存在分隔符碰撞。
+ * proxy 必须已由 parseChainProxyFields 归一化（host 已是规范形态），否则同一代理的
+ * 不同写法会得到不同签名。
+ * @param {{protocol: string, host: string, port: number, username: string, password: string}} proxy 代理字段
+ * @param {number} exp 过期时间戳（毫秒）
+ * @returns {string} 签名原文
+ */
+function chainVerifySigningString(proxy, exp) {
+    return JSON.stringify([
+        CHAIN_VERIFY_SIGN_DOMAIN,
+        proxy.protocol,
+        proxy.host,
+        proxy.port,
+        proxy.username,
+        proxy.password,
+        exp,
+    ]);
+}
+
+/**
+ * 为一个已通过验证的代理签发验证凭据（形如 `<exp>.<base64 签名>`）。
+ * 任何异常 / 无密钥时返回空串——宁可没有凭据，让添加时回退为重新验证。
+ * @param {object} env Worker 环境
+ * @param {{protocol: string, host: string, port: number, username: string, password: string}} proxy 已归一化的代理字段
+ * @returns {Promise<string>} 凭据文本，或空串表示签发失败
+ */
+async function issueChainVerifyToken(env, proxy) {
+    try {
+        const key = await chainVerifyKey(env);
+        if (!key) return "";
+        const exp = Date.now() + CHAIN_VERIFY_TOKEN_TTL_MS;
+        const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, te.encode(chainVerifySigningString(proxy, exp))));
+        return `${exp}.${b64(sig)}`;
+    } catch {
+        return "";
+    }
+}
+
+/**
+ * 校验验证凭据：格式、有效期（未过期且不得超出 TTL + 60s 容差，防止伪造超长有效期）
+ * 与签名（常数时间比较）。本函数绝不抛错，任何不满足都返回 false。
+ * @param {object} env Worker 环境
+ * @param {{protocol: string, host: string, port: number, username: string, password: string}} proxy 已归一化的代理字段
+ * @param {string} token 凭据文本
+ * @returns {Promise<boolean>} 是否有效
+ */
+async function verifyChainVerifyToken(env, proxy, token) {
+    try {
+        if (typeof token !== "string") return false;
+        const text = token.trim();
+        if (!text) return false;
+        const parts = text.split(".");
+        if (parts.length !== 2) return false;
+        const expRaw = parts[0];
+        const sigRaw = parts[1];
+        if (!/^\d{1,16}$/.test(expRaw) || !sigRaw) return false;
+        const exp = Number(expRaw);
+        if (!Number.isFinite(exp) || !Number.isInteger(exp) || String(exp) !== expRaw) return false;
+        const now = Date.now();
+        if (exp <= now) return false;
+        if (exp > now + CHAIN_VERIFY_TOKEN_TTL_MS + 60000) return false;
+        const key = await chainVerifyKey(env);
+        if (!key) return false;
+        const expected = new Uint8Array(await crypto.subtle.sign("HMAC", key, te.encode(chainVerifySigningString(proxy, exp))));
+        let provided = null;
+        try {
+            provided = ub64(sigRaw);
+        } catch {
+            return false;
+        }
+        return constantTimeEqual(provided, expected);
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * 把一个链式落地节点渲染成 mihomo YAML 列表项（首字符 "\n"，整体缩进 2 空格）。
+ * 字段：name / type / server / port / [tls / skip-cert-verify / alpn] / [username / password] / dialer-proxy。
+ * https 代理写成 http + tls: true + skip-cert-verify: true + alpn: ["http/1.1"]；
+ *   alpn 强制限制为 http/1.1：落地代理是 HTTP/1.1 代理，客户端若协商到 h2 (HTTP/2) 会连不上；
+ *   仅 https 分支输出 alpn，socks5 / http 节点不受影响。不写 udp 字段。
+ * @param {object} node 链式节点（需含 name / protocol / host / port）
+ * @returns {string} YAML 列表项文本
+ */
+function renderChainProxy(node) {
+    const name = JSON.stringify(String(node.name));
+    const protocol = node.protocol;
+    const type = protocol === "socks5" ? "socks5" : "http";
+    const lines = [
+        `  - name: ${name}`,
+        `    type: ${type}`,
+        `    server: ${yamlEndpointHost(node.host)}`,
+        `    port: ${node.port}`,
+    ];
+    if (protocol === "https") {
+        lines.push("    tls: true");
+        lines.push("    skip-cert-verify: true");
+        // 强制 ALPN 只协商 http/1.1：落地代理本身是 HTTP/1.1 代理，回落到 h2 会连不上。
+        lines.push('    alpn: ["http/1.1"]');
+    }
+    if (node.username && node.password) {
+        lines.push(`    username: ${JSON.stringify(String(node.username))}`);
+        lines.push(`    password: ${JSON.stringify(String(node.password))}`);
+    }
+    lines.push(`    dialer-proxy: ${JSON.stringify(CHAIN_DIALER_PROXY)}`);
+    return `\n${lines.join("\n")}`;
+}
+
+/* ---------------------------------------------------------------------------
+ * 12.1 代理可用性验证（移植自 demo/check socks5.js，只保留 socks5 / http / https）
+ * 流程：经代理 CONNECT www.iplocate.io:443 → TlsClient 握手 → GET /api/lookup → 解析出口信息。
+ * 说明：
+ *   - TlsClient 的 acceptCertificate 只检查证书非空、记录 sawCert，不校验证书链
+ *     （链式代理均为管理员自有 / 可信来源，此处不校验证书链为有意取舍：最坏只影响可用性判定与出口信息展示，不传输敏感数据）；
+ *   - https 代理连接时显式传 insecure: true（跳过证书校验），避免自签 / 过期证书导致不可用；
+ *   - 错误文案只保留可读原因，不回传用户名 / 密码等凭据。
+ * ------------------------------------------------------------------------- */
+
+/** 文本编解码器（TLS 与代理连接共用）。 */
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+/** 把各种二进制形态统一成 Uint8Array。 */
+function toUint8Array(data) {
+    if (data instanceof Uint8Array) return data;
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    if (!data) return new Uint8Array(0);
+    return new Uint8Array(data);
+}
+
+/** 取二进制数据的字节长度（空值返回 0）。 */
+function dataLength(data) {
+    if (!data) return 0;
+    if (typeof data.byteLength === "number") return data.byteLength;
+    if (typeof data.length === "number") return data.length;
+    return 0;
+}
+
+/** 去掉 IPv6 方括号。 */
+function stripIPv6Brackets(hostname) {
+    const host = String(hostname === null || hostname === undefined ? "" : hostname).trim();
+    return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+}
+
+/** 是否为点分十进制 IPv4。 */
+function isIPv4Host(value) {
+    const parts = String(value || "").split(".");
+    return parts.length === 4 && parts.every((part) => {
+        if (!/^\d{1,3}$/.test(part)) return false;
+        const num = Number(part);
+        return num >= 0 && num <= 255;
+    });
+}
+
+/** 是否为 IP 字面量（IPv4 或可被 URL 解析的 IPv6）。 */
+function isIPHostname(hostname) {
+    const host = stripIPv6Brackets(hostname);
+    if (isIPv4Host(host)) return true;
+    if (!host.includes(":")) return false;
+    try {
+        new URL(`http://[${host}]/`);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * 给 Promise 加超时（超时抛带 message 的 Error，原 Promise 仍在后台但结果被丢弃）。
+ * @template T
+ * @param {Promise<T>} promise 原 Promise
+ * @param {number} timeoutMs 超时毫秒
+ * @param {string} message 超时错误文案
+ * @returns {Promise<T>}
+ */
+async function withChainTimeout(promise, timeoutMs, message) {
+    let timer = null;
+    try {
+        return await Promise.race([
+            promise,
+            new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+            }),
+        ]);
+    } finally {
+        if (timer !== null) clearTimeout(timer);
+    }
+}
+
+/** 在缓冲区里找 HTTP 头结束位置（\r\n\r\n 之后的下标）；找不到返回 -1。 */
+function indexOfHeaderEnd(buffer) {
+    for (let i = 0; i < buffer.byteLength - 3; i += 1) {
+        if (buffer[i] === 0x0d && buffer[i + 1] === 0x0a && buffer[i + 2] === 0x0d && buffer[i + 3] === 0x0a) {
+            return i + 4;
+        }
+    }
+    return -1;
+}
+
+/** 文本的 UTF-8 Base64（避免 btoa 对非 Latin-1 字符抛错）。 */
+function base64OfText(text) {
+    const bytes = textEncoder.encode(String(text));
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);
+    return btoa(binary);
+}
+
+/** 生成代理 Basic 认证头（无认证返回空串）。 */
+function chainBasicAuthHeader(proxy) {
+    if (!proxy.username || !proxy.password) return "";
+    return `Proxy-Authorization: Basic ${base64OfText(`${proxy.username}:${proxy.password}`)}\r\n`;
+}
+
+/**
+ * 建立到目标主机的 SOCKS5 隧道（RFC 1928，支持无认证与用户名 / 密码认证）。
+ * TCP 是字节流：所有握手应答都按「长度精确读取」（带内部缓冲）重组，允许代理把应答拆成任意分片；
+ * 若 CONNECT 应答之后缓冲里还有多余字节（代理提前发来的隧道数据），返回带前置缓冲的 readable，
+ * 保证这些字节不会丢失（与 chainHttpConnect 的处理方式一致）。
+ * @param {{host: string, port: number, username: string, password: string}} proxy 已归一化代理
+ * @param {string} targetHost 目标主机（域名）
+ * @param {number} targetPort 目标端口
+ * @returns {Promise<any>} 隧道 socket（readable / writable / close）
+ */
+async function chainSocks5Connect(proxy, targetHost, targetPort) {
+    const socket = connect({ hostname: stripIPv6Brackets(proxy.host), port: proxy.port });
+    const writer = socket.writable.getWriter();
+    const reader = socket.readable.getReader();
+    // 已读入但尚未消费的字节缓冲（分片重组 + CONNECT 应答后的残留隧道数据）
+    let buffered = new Uint8Array(0);
+    /**
+     * 精确读取 count 个字节（不足时持续读；支持一次 read 返回多个/半个字段）。
+     * @param {number} count 需要的字节数
+     * @param {string} timeoutMessage 超时错误文案
+     * @param {string} closedMessage 连接提前关闭时的错误文案
+     * @returns {Promise<Uint8Array>}
+     */
+    const readExact = async (count, timeoutMessage, closedMessage) => {
+        while (buffered.byteLength < count) {
+            const { done, value } = await withChainTimeout(reader.read(), CHAIN_CONNECT_TIMEOUT_MS, timeoutMessage);
+            if (done || !value) throw new Error(closedMessage || timeoutMessage);
+            buffered = concatBytes(buffered, value);
+        }
+        const out = buffered.slice(0, count);
+        buffered = buffered.slice(count);
+        return out;
+    };
+    try {
+        await withChainTimeout(socket.opened, CHAIN_CONNECT_TIMEOUT_MS, "SOCKS5 proxy connection timed out");
+        const hasAuth = Boolean(proxy.username) && Boolean(proxy.password);
+        const authMethods = hasAuth
+            ? new Uint8Array([0x05, 0x02, 0x00, 0x02])
+            : new Uint8Array([0x05, 0x01, 0x00]);
+        await writer.write(authMethods);
+
+        const methodReply = await readExact(
+            2,
+            "SOCKS5 authentication negotiation timed out",
+            "SOCKS5 method selection failed",
+        );
+        if (methodReply[0] !== 0x05) throw new Error("SOCKS5 method selection failed");
+        const selectedMethod = methodReply[1];
+
+        if (selectedMethod === 0x02) {
+            if (!hasAuth) throw new Error("SOCKS5 requires authentication");
+            const userBytes = textEncoder.encode(proxy.username);
+            const passBytes = textEncoder.encode(proxy.password);
+            if (userBytes.byteLength > 255 || passBytes.byteLength > 255) {
+                throw new Error("SOCKS5 username/password is too long");
+            }
+            await writer.write(new Uint8Array([0x01, userBytes.length, ...userBytes, passBytes.length, ...passBytes]));
+            const authReply = await readExact(
+                2,
+                "SOCKS5 username/password authentication timed out",
+                "SOCKS5 authentication failed",
+            );
+            if (authReply[1] !== 0x00) throw new Error("SOCKS5 authentication failed");
+        } else if (selectedMethod !== 0x00) {
+            throw new Error(`SOCKS5 unsupported auth method: ${selectedMethod}`);
+        }
+
+        const hostBytes = textEncoder.encode(targetHost);
+        if (hostBytes.byteLength > 255) throw new Error("Target hostname is too long for SOCKS5");
+        const connectPacket = new Uint8Array([
+            0x05, 0x01, 0x00, 0x03, hostBytes.length, ...hostBytes, targetPort >> 8, targetPort & 0xff,
+        ]);
+        await writer.write(connectPacket);
+
+        // CONNECT 应答：VER REP RSV ATYP + BND.ADDR + BND.PORT，按 ATYP 决定后续长度
+        const connectHead = await readExact(
+            4,
+            "SOCKS5 CONNECT timed out",
+            "SOCKS5 connection failed: closed",
+        );
+        if (connectHead[0] !== 0x05) throw new Error("SOCKS5 connection failed: invalid reply version");
+        if (connectHead[1] !== 0x00) throw new Error(`SOCKS5 connection failed: ${connectHead[1]}`);
+        const addressType = connectHead[3];
+        let remainder = 0;
+        if (addressType === 0x01) {
+            remainder = 4 + 2;                     // IPv4 + PORT
+        } else if (addressType === 0x04) {
+            remainder = 16 + 2;                    // IPv6 + PORT
+        } else if (addressType === 0x03) {
+            const lengthByte = await readExact(
+                1,
+                "SOCKS5 CONNECT timed out",
+                "SOCKS5 connection failed: closed",
+            );
+            remainder = lengthByte[0] + 2;         // DOMAIN + PORT
+        } else {
+            throw new Error(`SOCKS5 connection failed: unsupported address type ${addressType}`);
+        }
+        if (remainder > 0) {
+            await readExact(remainder, "SOCKS5 CONNECT timed out", "SOCKS5 connection failed: closed");
+        }
+
+        writer.releaseLock();
+        reader.releaseLock();
+        if (buffered.byteLength > 0) {
+            // CONNECT 应答后已提前收到的隧道数据：通过包装的 readable 先输出，再透传 socket 可读流
+            const leftover = buffered;
+            const readable = new ReadableStream({
+                async start(controller) {
+                    try {
+                        controller.enqueue(leftover);
+                        const tailReader = socket.readable.getReader();
+                        try {
+                            while (true) {
+                                const { done, value } = await tailReader.read();
+                                if (done) break;
+                                if (value && value.byteLength) controller.enqueue(value);
+                            }
+                            controller.close();
+                        } finally {
+                            try { tailReader.releaseLock(); } catch { /* 忽略 */ }
+                        }
+                    } catch (error) {
+                        try { controller.error(error); } catch { /* 忽略 */ }
+                    }
+                },
+                cancel() {
+                    try { socket.close(); } catch { /* 忽略 */ }
+                },
+            });
+            return {
+                readable,
+                writable: socket.writable,
+                close: () => socket.close(),
+            };
+        }
+        return socket;
+    } catch (error) {
+        try { writer.releaseLock(); } catch { /* 忽略 */ }
+        try { reader.releaseLock(); } catch { /* 忽略 */ }
+        try { socket.close(); } catch { /* 忽略 */ }
+        throw error;
+    }
+}
+
+/**
+ * 通过 HTTP / HTTPS 代理建立到目标主机的 CONNECT 隧道。
+ * secureProxy 为 true 时用 cloudflare:sockets 的 secureTransport 直连 TLS 代理（仅 httpConnect 旧路径用）。
+ * 注意：当前检查流程里 https 代理走 chainHttpsConnect（TlsClient + skip cert verify），本函数只处理 http。
+ * @param {{host: string, port: number, username: string, password: string}} proxy 已归一化代理
+ * @param {string} targetHost 目标主机
+ * @param {number} targetPort 目标端口
+ * @param {boolean} [secureProxy] 是否以 TLS 连接代理
+ * @returns {Promise<any>} 隧道（readable / writable / close）
+ */
+async function chainHttpConnect(proxy, targetHost, targetPort, secureProxy = false) {
+    const label = secureProxy ? "HTTPS" : "HTTP";
+    const socket = secureProxy
+        ? connect({ hostname: stripIPv6Brackets(proxy.host), port: proxy.port }, { secureTransport: "on", allowHalfOpen: false })
+        : connect({ hostname: stripIPv6Brackets(proxy.host), port: proxy.port });
+    const writer = socket.writable.getWriter();
+    const reader = socket.readable.getReader();
+    try {
+        await withChainTimeout(socket.opened, CHAIN_CONNECT_TIMEOUT_MS, `${label} proxy connection timed out`);
+        const auth = chainBasicAuthHeader(proxy);
+        const request = `CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\n${auth}User-Agent: Mozilla/5.0\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\n\r\n`;
+        await writer.write(textEncoder.encode(request));
+        writer.releaseLock();
+
+        let responseBuffer = new Uint8Array(0);
+        let headerEndIndex = -1;
+        while (headerEndIndex === -1 && responseBuffer.byteLength < 8192) {
+            const { done, value } = await withChainTimeout(
+                reader.read(),
+                CHAIN_CONNECT_TIMEOUT_MS,
+                `${label} proxy CONNECT response timed out`,
+            );
+            if (done || !value) throw new Error(`${label} proxy closed before returning CONNECT response`);
+            responseBuffer = concatBytes(responseBuffer, value);
+            headerEndIndex = indexOfHeaderEnd(responseBuffer);
+        }
+
+        if (headerEndIndex === -1) throw new Error("Proxy CONNECT response headers are too large or invalid");
+        const statusLine = textDecoder.decode(responseBuffer.slice(0, headerEndIndex)).split("\r\n")[0] || "";
+        const statusMatch = statusLine.match(/HTTP\/\d(?:\.\d)?\s+(\d+)/i);
+        const statusCode = statusMatch ? Number(statusMatch[1]) : NaN;
+        if (!Number.isFinite(statusCode) || statusCode < 200 || statusCode >= 300) {
+            throw new Error(`CONNECT failed: ${statusLine || statusCode}`);
+        }
+
+        reader.releaseLock();
+        // 某些 HTTP 代理会先回 200 再异步连接上游（就绪前可能丢弃紧随其后的客户端首包）。
+        // 这里让出极短窗口，避免立即发送的 TLS ClientHello 被这类代理吞掉；对正常代理无副作用。
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        if (responseBuffer.byteLength > headerEndIndex) {
+            const bufferedData = responseBuffer.slice(headerEndIndex);
+            const readable = new ReadableStream({
+                async start(controller) {
+                    try {
+                        controller.enqueue(bufferedData);
+                        const bufferedReader = socket.readable.getReader();
+                        try {
+                            while (true) {
+                                const { done, value } = await bufferedReader.read();
+                                if (done) break;
+                                if (value && value.byteLength) controller.enqueue(value);
+                            }
+                            controller.close();
+                        } finally {
+                            try { bufferedReader.releaseLock(); } catch { /* 忽略 */ }
+                        }
+                    } catch (error) {
+                        controller.error(error);
+                    }
+                },
+                cancel() {
+                    try { socket.close(); } catch { /* 忽略 */ }
+                },
+            });
+            return {
+                readable,
+                writable: socket.writable,
+                close: () => socket.close(),
+            };
+        }
+        return socket;
+    } catch (error) {
+        try { writer.releaseLock(); } catch { /* 忽略 */ }
+        try { reader.releaseLock(); } catch { /* 忽略 */ }
+        try { socket.close(); } catch { /* 忽略 */ }
+        throw error;
+    }
+}
+
+/**
+ * 通过 HTTPS 代理（TLS 隧道里的 HTTP CONNECT）建立到目标主机的隧道。
+ * 代理侧 TLS 用 TlsClient（insecure: true，显式跳过证书校验；先 AES-GCM 优先，失败回退 ChaCha20）。
+ * @param {{host: string, port: number, username: string, password: string}} proxy 已归一化代理
+ * @param {string} targetHost 目标主机
+ * @param {number} targetPort 目标端口
+ * @returns {Promise<any>} 隧道（readable / writable / close）
+ */
+async function chainHttpsConnect(proxy, targetHost, targetPort) {
+    let tlsSocket = null;
+    const proxyHost = stripIPv6Brackets(proxy.host);
+    const tlsServerName = isIPHostname(proxy.host) ? "" : proxyHost;
+    const openProxyTls = async (allowChacha) => {
+        const proxySocket = connect({ hostname: proxyHost, port: proxy.port });
+        try {
+            await withChainTimeout(proxySocket.opened, CHAIN_CONNECT_TIMEOUT_MS, "HTTPS proxy TCP connection timed out");
+            const socket = new TlsClient(proxySocket, {
+                serverName: tlsServerName,
+                timeout: CHAIN_READ_TIMEOUT_MS,
+                allowChacha,
+                insecure: true,
+            });
+            await withChainTimeout(socket.handshake(), CHAIN_CHECK_TIMEOUT_MS, "HTTPS proxy TLS handshake timed out");
+            return socket;
+        } catch (error) {
+            try { proxySocket.close(); } catch { /* 忽略 */ }
+            throw error;
+        }
+    };
+
+    try {
+        try {
+            tlsSocket = await openProxyTls(false);
+        } catch (error) {
+            const message = error && error.message ? error.message : String(error);
+            if (!/cipher|handshake|TLS Alert|ServerHello|Finished|Unsupported|Missing TLS/i.test(message)) throw error;
+            tlsSocket = await openProxyTls(true);
+        }
+
+        const auth = chainBasicAuthHeader(proxy);
+        const request = `CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\n${auth}User-Agent: Mozilla/5.0\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\n\r\n`;
+        await tlsSocket.write(textEncoder.encode(request));
+
+        let responseBuffer = new Uint8Array(0);
+        let headerEndIndex = -1;
+        while (headerEndIndex === -1 && responseBuffer.byteLength < 8192) {
+            const value = await withChainTimeout(tlsSocket.read(), CHAIN_CONNECT_TIMEOUT_MS, "HTTPS proxy CONNECT response timed out");
+            if (!value) throw new Error("HTTPS proxy closed before returning CONNECT response");
+            responseBuffer = concatBytes(responseBuffer, value);
+            headerEndIndex = indexOfHeaderEnd(responseBuffer);
+        }
+
+        if (headerEndIndex === -1) throw new Error("Proxy CONNECT response headers are too large or invalid");
+        const statusLine = textDecoder.decode(responseBuffer.slice(0, headerEndIndex)).split("\r\n")[0] || "";
+        const statusMatch = statusLine.match(/HTTP\/\d(?:\.\d)?\s+(\d+)/i);
+        const statusCode = statusMatch ? Number(statusMatch[1]) : NaN;
+        if (!Number.isFinite(statusCode) || statusCode < 200 || statusCode >= 300) {
+            throw new Error(`CONNECT failed: ${statusLine || statusCode}`);
+        }
+
+        const bufferedData = responseBuffer.byteLength > headerEndIndex
+            ? responseBuffer.slice(headerEndIndex)
+            : new Uint8Array(0);
+        const close = () => {
+            try { tlsSocket.close(); } catch { /* 忽略 */ }
+        };
+        const readable = new ReadableStream({
+            async start(controller) {
+                try {
+                    if (dataLength(bufferedData) > 0) controller.enqueue(toUint8Array(bufferedData));
+                    while (true) {
+                        const data = await tlsSocket.read();
+                        if (!data) break;
+                        if (data.byteLength > 0) controller.enqueue(data);
+                    }
+                    controller.close();
+                } catch (error) {
+                    try { controller.error(error); } catch { /* 忽略 */ }
+                }
+            },
+            cancel() {
+                close();
+            },
+        });
+        const writable = new WritableStream({
+            async write(chunk) {
+                await tlsSocket.write(toUint8Array(chunk));
+            },
+            close() {
+                close();
+            },
+            abort() {
+                close();
+            },
+        });
+        return { readable, writable, close };
+    } catch (error) {
+        try { tlsSocket?.close?.(); } catch { /* 忽略 */ }
+        throw error;
+    }
+}
+
+/** 从 iplocate.io 返回的 JSON 里取第一个非空文本。 */
+function chainFirstText() {
+    for (let i = 0; i < arguments.length; i += 1) {
+        const value = arguments[i];
+        if (value === undefined || value === null) continue;
+        if (typeof value === "object") continue;
+        const text = String(value).trim();
+        if (text) return text;
+    }
+    return "";
+}
+
+/**
+ * 从 iplocate.io /api/lookup 的响应 JSON 提取出口信息（兼容扁平与 location 嵌套两种字段形态）。
+ * @param {object|null} exit 解析后的 JSON
+ * @returns {{ip: string|null, country: string|null, countryCode: string|null, city: string|null}}
+ */
+function chainExitSummary(exit) {
+    const obj = exit && typeof exit === "object" ? exit : {};
+    const location = obj.location && typeof obj.location === "object" ? obj.location : {};
+    const ip = chainFirstText(obj.ip);
+    const country = chainFirstText(obj.country, obj.countryName, obj.country_name, location.country);
+    let countryCode = chainFirstText(obj.country_code, obj.countryCode, location.country_code, location.countryCode);
+    if (countryCode && /^[a-z]{2}$/i.test(countryCode)) countryCode = countryCode.toUpperCase();
+    const city = chainFirstText(obj.city, location.city);
+    return {
+        ip: ip || null,
+        country: country || null,
+        countryCode: countryCode || null,
+        city: city || null,
+    };
+}
+
+/** 把验证异常整理成可读、脱敏（不含凭据）、限长的错误文案。 */
+function chainCheckErrorText(error) {
+    let text = "";
+    if (error && typeof error.message === "string") text = error.message;
+    else if (error !== undefined && error !== null) text = String(error);
+    text = text.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+    if (!text) text = "Proxy check failed";
+    return text.length > 180 ? `${text.slice(0, 180)}...` : text;
+}
+
+/**
+ * 验证一个链式代理：经代理 CONNECT www.iplocate.io:443，TLS 握手后 GET /api/lookup 取出口信息。
+ * 永不抛错：成功 / 失败都返回统一结构（失败时 ip/country/countryCode/city 为 null）。
+ * @param {{protocol: string, host: string, port: number, username: string, password: string}} proxy 已归一化代理
+ * @returns {Promise<{success: boolean, ip: string|null, country: string|null,
+ *                    countryCode: string|null, city: string|null, responseTime: number, error: string|null}>}
+ */
+async function checkChainProxy(proxy) {
+    const startedAt = Date.now();
+    let tunnel = null;
+    try {
+        let tunnelPromise;
+        if (proxy.protocol === "socks5") tunnelPromise = chainSocks5Connect(proxy, CHAIN_CHECK_TARGET_HOST, CHAIN_CHECK_TARGET_PORT);
+        else if (proxy.protocol === "http") tunnelPromise = chainHttpConnect(proxy, CHAIN_CHECK_TARGET_HOST, CHAIN_CHECK_TARGET_PORT, false);
+        else tunnelPromise = chainHttpsConnect(proxy, CHAIN_CHECK_TARGET_HOST, CHAIN_CHECK_TARGET_PORT);
+
+        tunnel = await withChainTimeout(tunnelPromise, CHAIN_CHECK_TIMEOUT_MS, "Proxy connection timed out");
+        const tlsSocket = new TlsClient(tunnel, {
+            serverName: CHAIN_CHECK_TARGET_HOST,
+            timeout: CHAIN_READ_TIMEOUT_MS,
+            allowChacha: true,
+        });
+        let summary = null;
+        try {
+            await withChainTimeout(tlsSocket.handshake(), CHAIN_CHECK_TIMEOUT_MS, "Target TLS handshake timed out");
+            await tlsSocket.write(textEncoder.encode([
+                "GET /api/lookup HTTP/1.1",
+                `Host: ${CHAIN_CHECK_TARGET_HOST}`,
+                "User-Agent: Mozilla/5.0 WarpYaml-ChainCheck/1.0",
+                "Accept: application/json",
+                "Connection: close",
+                "",
+                "",
+            ].join("\r\n")));
+
+            let responseBuffer = new Uint8Array(0);
+            while (responseBuffer.byteLength < CHAIN_MAX_RESPONSE_BYTES) {
+                const value = await withChainTimeout(tlsSocket.read(), CHAIN_READ_TIMEOUT_MS, "Reading target response timed out");
+                if (!value) break;
+                if (!value.byteLength) continue;
+                responseBuffer = concatBytes(responseBuffer, value);
+
+                const currentHeaderEndIndex = indexOfHeaderEnd(responseBuffer);
+                if (currentHeaderEndIndex === -1) continue;
+                const currentHeaderText = textDecoder.decode(responseBuffer.slice(0, currentHeaderEndIndex));
+                const currentLengthMatch = currentHeaderText.match(/\r\ncontent-length:\s*(\d+)/i);
+                if (currentLengthMatch) {
+                    if (responseBuffer.byteLength >= currentHeaderEndIndex + Number(currentLengthMatch[1])) break;
+                } else if (/\r\ntransfer-encoding:\s*chunked/i.test(currentHeaderText)
+                    && textDecoder.decode(responseBuffer).includes("\r\n0\r\n\r\n")) {
+                    break;
+                }
+            }
+            if (!responseBuffer.byteLength) throw new Error("Target returned no data");
+
+            const headerEndIndex = indexOfHeaderEnd(responseBuffer);
+            if (headerEndIndex === -1) throw new Error("Invalid target response headers");
+            const headerText = textDecoder.decode(responseBuffer.slice(0, headerEndIndex));
+            const statusLine = headerText.split("\r\n")[0] || "";
+            const statusMatch = statusLine.match(/HTTP\/\d(?:\.\d)?\s+(\d+)/i);
+            const statusCode = statusMatch ? Number(statusMatch[1]) : NaN;
+            if (!Number.isFinite(statusCode) || statusCode < 200 || statusCode >= 300) {
+                throw new Error(`Target /api/lookup request failed: ${statusLine || "invalid status"}`);
+            }
+
+            let bodyBytes = responseBuffer.slice(headerEndIndex);
+            const lengthMatch = headerText.match(/\r\ncontent-length:\s*(\d+)/i);
+            if (lengthMatch) bodyBytes = bodyBytes.slice(0, Number(lengthMatch[1]));
+
+            let bodyText = textDecoder.decode(bodyBytes);
+            if (/\r\ntransfer-encoding:\s*chunked/i.test(headerText)) {
+                let cursor = 0;
+                let output = "";
+                while (cursor < bodyText.length) {
+                    const lineEnd = bodyText.indexOf("\r\n", cursor);
+                    if (lineEnd === -1) break;
+                    const sizeText = bodyText.slice(cursor, lineEnd).split(";")[0].trim();
+                    const size = parseInt(sizeText, 16);
+                    if (!Number.isFinite(size)) break;
+                    cursor = lineEnd + 2;
+                    if (size === 0) break;
+                    output += bodyText.slice(cursor, cursor + size);
+                    cursor += size + 2;
+                }
+                bodyText = output || bodyText;
+            }
+
+            let exit;
+            try {
+                exit = JSON.parse(bodyText.trim());
+            } catch {
+                throw new Error("Target /api/lookup did not return valid JSON");
+            }
+            summary = chainExitSummary(exit);
+            if (!summary.ip) throw new Error("Target /api/lookup returned no IP address");
+        } finally {
+            try { tlsSocket.close(); } catch { /* 忽略 */ }
+        }
+
+        return {
+            success: true,
+            ip: summary.ip,
+            country: summary.country,
+            countryCode: summary.countryCode,
+            city: summary.city,
+            responseTime: Date.now() - startedAt,
+            error: null,
+        };
+    } catch (error) {
+        return {
+            success: false,
+            ip: null,
+            country: null,
+            countryCode: null,
+            city: null,
+            responseTime: Date.now() - startedAt,
+            error: chainCheckErrorText(error),
+        };
+    } finally {
+        try { tunnel?.close?.(); } catch { /* 忽略 */ }
+    }
+}
+
+/* ---------------------------------------------------------------------------
+ * 12.2 API 处理函数（均在 /api/* 鉴权之后调用）
+ * ------------------------------------------------------------------------- */
+
+/**
+ * POST /api/check：验证一个代理的可用性与出口信息。
+ * 请求体非法返回 400 {ok:false, error}；验证结果一律 HTTP 200（成功 / 失败看 success 字段）。
+ * 验证成功时额外返回 `verifyToken`（绑定该代理字段的短期 HMAC 凭据，签发失败为空串），
+ * 供 POST /api/chain 免重复验证使用。
+ * @param {object} env Worker 环境
+ * @param {Request} request 原始请求
+ * @returns {Promise<Response>}
+ */
+async function handleChainCheck(env, request) {
+    let payload;
+    try {
+        payload = await request.json();
+    } catch {
+        return json({ ok: false, error: "请求体必须是 JSON" }, 400);
+    }
+    const parsed = parseChainProxyFields(payload);
+    if (!parsed.ok) return json({ ok: false, error: parsed.error }, 400);
+    const result = await checkChainProxy(parsed.proxy);
+    if (result && result.success === true) {
+        const verifyToken = await issueChainVerifyToken(env, parsed.proxy);
+        return json({ ...result, verifyToken });
+    }
+    return json(result);
+}
+
+/**
+ * GET /api/chain：列出全部链式落地节点（含代理字段，仅管理员可见；前端不展示密码明文）。
+ * @param {object} env Worker 环境
+ * @returns {Promise<Response>}
+ */
+async function handleChainList(env) {
+    const nodes = await readChainNodes(env);
+    return json({ ok: true, nodes });
+}
+
+/**
+ * POST /api/chain：添加一个链式落地节点。
+ * 顺序：校验字段 → 轻量查重（不发网络）→ 验证（携带有效 verifyToken 则免重复验证，否则后端重新验证）
+ * → 互斥区重读 KV / 定名 / 查重 / 写入。
+ * source 只影响命名（custom 用 name，cm 用 baseName 自动编号），**不再决定是否跳过验证**：
+ * 没有 / 无效 / 过期的 verifyToken 一律由后端重新执行代理可用性验证。
+ * @param {object} env Worker 环境
+ * @param {Request} request 原始请求
+ * @returns {Promise<Response>}
+ */
+async function handleChainAdd(env, request) {
+    let payload;
+    try {
+        payload = await request.json();
+    } catch {
+        return json({ ok: false, error: "请求体必须是 JSON" }, 400);
+    }
+    const parsed = parseChainAddPayload(payload);
+    if (!parsed.ok) return json({ ok: false, error: parsed.error }, 400);
+    const proxy = parsed.proxy;
+    const input = parsed.input;
+    const isCustom = parsed.source === CHAIN_SOURCE_CUSTOM;
+
+    // 轻量预检：能立刻判定的冲突不必等 12 秒的代理验证；
+    // 同时先用写路径读取确认 KV 可读且数据合法（读失败 / 损坏时直接 500，绝不当空列表覆盖存量）
+    const snapshotLoad = await loadChainNodesForWrite(env);
+    if (!snapshotLoad.ok) return json({ ok: false, error: snapshotLoad.error || "读取链式节点失败" }, 500);
+    const snapshot = snapshotLoad.nodes;
+    if (findDuplicateChainNode(snapshot, proxy)) {
+        return json({ ok: false, code: "DUPLICATE_PROXY", error: "该代理已存在（协议、地址、端口、用户名均相同）" }, 409);
+    }
+    if (isCustom) {
+        const conflict = chainNameConflictReason(input.name, snapshot);
+        if (conflict) return json({ ok: false, code: "NAME_CONFLICT", error: conflict }, 409);
+    } else if (chainNameShapeConflict(`${input.baseName}-1`)) {
+        return json({ ok: false, code: "NAME_CONFLICT", error: "baseName 展开后的名称与保留命名规则冲突" }, 409);
+    }
+
+    // 添加前验证：只有服务端签发且仍在有效期内的 verifyToken 才能免重复验证；
+    // 没有 / 无效 / 过期一律由后端重新验证（custom 与 cm 走同一段逻辑，source 不再是开关）
+    const rawToken = typeof payload.verifyToken === "string" ? payload.verifyToken.trim() : "";
+    let verified = false;
+    if (rawToken && rawToken.length <= 512) {
+        verified = await verifyChainVerifyToken(env, proxy, rawToken);
+    }
+    if (!verified) {
+        const check = await checkChainProxy(proxy);
+        if (!check.success) {
+            return json({
+                ok: false,
+                code: "CHECK_FAILED",
+                error: `代理验证未通过：${check.error || "未知原因"}`,
+            }, 400);
+        }
+    }
+
+    // 临界区：重读 KV → 定名 / 查重 → 写入（同一 isolate 内串行，避免并发重名或覆盖）
+    return await withChainLock(async () => {
+        const loaded = await loadChainNodesForWrite(env);
+        if (!loaded.ok) return json({ ok: false, error: loaded.error || "读取链式节点失败" }, 500);
+        const nodes = loaded.nodes;
+        if (findDuplicateChainNode(nodes, proxy)) {
+            return json({ ok: false, code: "DUPLICATE_PROXY", error: "该代理已存在（协议、地址、端口、用户名均相同）" }, 409);
+        }
+        let name = "";
+        if (isCustom) {
+            const conflict = chainNameConflictReason(input.name, nodes);
+            if (conflict) return json({ ok: false, code: "NAME_CONFLICT", error: conflict }, 409);
+            name = input.name;
+        } else {
+            if (chainNameShapeConflict(`${input.baseName}-1`)) {
+                return json({ ok: false, code: "NAME_CONFLICT", error: "baseName 展开后的名称与保留命名规则冲突" }, 409);
+            }
+            name = nextChainNodeName(nodes, input.baseName);
+            if (!name) {
+                return json({ ok: false, code: "NAME_CONFLICT", error: "无法分配唯一节点名称（名称过长或与保留命名冲突）" }, 409);
+            }
+        }
+        const node = {
+            id: newChainNodeId(),
+            name,
+            protocol: proxy.protocol,
+            host: proxy.host,
+            port: proxy.port,
+            username: proxy.username,
+            password: proxy.password,
+            source: parsed.source,
+            createdAt: Date.now(),
+        };
+        nodes.push(node);
+        const saved = await writeChainNodes(env, nodes);
+        if (!saved) return json({ ok: false, error: "写入 KV 失败" }, 500);
+        return json({ ok: true, node }, 200);
+    });
+}
+
+/**
+ * DELETE /api/chain?id=<id>：删除指定链式落地节点。
+ * @param {object} env Worker 环境
+ * @param {URL} url 请求 URL
+ * @returns {Promise<Response>}
+ */
+async function handleChainDelete(env, url) {
+    const id = String(url.searchParams.get("id") || "").trim();
+    if (!id) return json({ ok: false, error: "缺少 id 参数" }, 400);
+    return await withChainLock(async () => {
+        const loaded = await loadChainNodesForWrite(env);
+        if (!loaded.ok) return json({ ok: false, error: loaded.error || "读取链式节点失败" }, 500);
+        const nodes = loaded.nodes;
+        const index = nodes.findIndex((node) => node.id === id);
+        if (index < 0) return json({ ok: false, error: "节点不存在" }, 404);
+        nodes.splice(index, 1);
+        const saved = await writeChainNodes(env, nodes);
+        if (!saved) return json({ ok: false, error: "写入 KV 失败" }, 500);
+        return json({ ok: true });
+    });
+}
+
+/**
+ * PATCH /api/chain：按 `{order: [id, ...]}` 重排全部链式落地节点（写回 KV 数组顺序，
+ * 订阅 YAML 直接按该顺序渲染 proxies 与「🏠 落地选择」）。
+ * 校验：请求体必须是 JSON；`order` 必须是非空字符串数组、无重复，且与当前 KV 中的
+ * 全部节点 id 集合完全一致（缺失 / 多余 / 未知 id 一律 409 `ORDER_MISMATCH`，不写 KV）。
+ * 写路径同样走 isolate 互斥队列 + 写路径读取：KV 读失败或已有数据损坏返回 500 且不覆盖存量。
+ * 空列表时只接受 `order: []`（返回 ok 但不写脏数据）。
+ * @param {object} env Worker 环境
+ * @param {Request} request 原始请求
+ * @returns {Promise<Response>}
+ */
+async function handleChainReorder(env, request) {
+    let payload;
+    try {
+        payload = await request.json();
+    } catch {
+        return json({ ok: false, code: "INVALID_ORDER", error: "请求体必须是 JSON" }, 400);
+    }
+    if (!payload || typeof payload !== "object" || !Array.isArray(payload.order)) {
+        return json({ ok: false, code: "INVALID_ORDER", error: "order 必须是节点 id 数组" }, 400);
+    }
+    const order = payload.order;
+    for (const rawId of order) {
+        if (typeof rawId !== "string" || rawId.trim() === "") {
+            return json({ ok: false, code: "INVALID_ORDER", error: "order 只能包含非空的节点 id 字符串" }, 400);
+        }
+    }
+    return await withChainLock(async () => {
+        const loaded = await loadChainNodesForWrite(env);
+        if (!loaded.ok) return json({ ok: false, error: loaded.error || "读取链式节点失败" }, 500);
+        const nodes = loaded.nodes;
+        const byId = new Map();
+        for (const node of nodes) {
+            if (byId.has(node.id)) {
+                // KV 里出现重复 id（脏数据）：拒绝重排，避免丢掉其中一条或覆盖存量
+                return json({ ok: false, code: "ORDER_MISMATCH", error: "链式节点数据存在重复 id，已拒绝重排" }, 500);
+            }
+            byId.set(node.id, node);
+        }
+        if (order.length !== nodes.length) {
+            return json({
+                ok: false,
+                code: "ORDER_MISMATCH",
+                error: `order 必须包含当前全部链式节点 id（期望 ${nodes.length} 个，实际 ${order.length} 个）`,
+            }, 409);
+        }
+        const seen = new Set();
+        const next = [];
+        for (const id of order) {
+            if (seen.has(id)) {
+                return json({ ok: false, code: "ORDER_MISMATCH", error: "order 中存在重复 id" }, 409);
+            }
+            const node = byId.get(id);
+            if (!node) {
+                return json({ ok: false, code: "ORDER_MISMATCH", error: "order 包含未知的节点 id" }, 409);
+            }
+            seen.add(id);
+            next.push(node);
+        }
+        if (next.length !== nodes.length) {
+            return json({ ok: false, code: "ORDER_MISMATCH", error: "order 与现有节点集合不一致" }, 409);
+        }
+        const saved = await writeChainNodes(env, next);
+        if (!saved) return json({ ok: false, error: "写入 KV 失败" }, 500);
+        return json({ ok: true, nodes: next }, 200);
+    });
+}
+
+/* ---------------------------------------------------------------------------
+ * 12.3 TLSClientMini（移植自 demo/check socks5.js 的 TlsClient，供 https 代理与目标 HTTPS 使用）
+ * 支持 TLS 1.3（AES-128/256-GCM、ChaCha20-Poly1305）与 TLS 1.2（ECDHE），X25519 / P-256。
+ * 证书：acceptCertificate 只检查非空并记录，不校验证书链（与 demo 行为一致）；
+ *       https 代理调用时显式传 insecure: true（本实现下同样跳过）。
+ * ------------------------------------------------------------------------- */
+
+const TLS_VERSION_10 = 769;
+const TLS_VERSION_12 = 771;
+const TLS_VERSION_13 = 772;
+const CONTENT_TYPE_CHANGE_CIPHER_SPEC = 20;
+const CONTENT_TYPE_ALERT = 21;
+const CONTENT_TYPE_HANDSHAKE = 22;
+const CONTENT_TYPE_APPLICATION_DATA = 23;
+const HANDSHAKE_TYPE_CLIENT_HELLO = 1;
+const HANDSHAKE_TYPE_SERVER_HELLO = 2;
+const HANDSHAKE_TYPE_NEW_SESSION_TICKET = 4;
+const HANDSHAKE_TYPE_ENCRYPTED_EXTENSIONS = 8;
+const HANDSHAKE_TYPE_CERTIFICATE = 11;
+const HANDSHAKE_TYPE_SERVER_KEY_EXCHANGE = 12;
+const HANDSHAKE_TYPE_CERTIFICATE_REQUEST = 13;
+const HANDSHAKE_TYPE_SERVER_HELLO_DONE = 14;
+const HANDSHAKE_TYPE_CERTIFICATE_VERIFY = 15;
+const HANDSHAKE_TYPE_CLIENT_KEY_EXCHANGE = 16;
+const HANDSHAKE_TYPE_FINISHED = 20;
+const HANDSHAKE_TYPE_KEY_UPDATE = 24;
+const EXT_SERVER_NAME = 0;
+const EXT_SUPPORTED_GROUPS = 10;
+const EXT_EC_POINT_FORMATS = 11;
+const EXT_SIGNATURE_ALGORITHMS = 13;
+const EXT_APPLICATION_LAYER_PROTOCOL_NEGOTIATION = 16;
+const EXT_SUPPORTED_VERSIONS = 43;
+const EXT_PSK_KEY_EXCHANGE_MODES = 45;
+const EXT_KEY_SHARE = 51;
+const ALERT_CLOSE_NOTIFY = 0;
+const ALERT_LEVEL_WARNING = 1;
+const ALERT_UNRECOGNIZED_NAME = 112;
+const shouldIgnoreTlsAlert = (fragment) => fragment?.[0] === ALERT_LEVEL_WARNING && fragment?.[1] === ALERT_UNRECOGNIZED_NAME;
+const EMPTY_BYTES = new Uint8Array(0);
+const TLS_MAX_PLAINTEXT_FRAGMENT = 16 * 1024;
+
+const CIPHER_SUITES_BY_ID = new Map([
+    [4865, { id: 4865, keyLen: 16, ivLen: 12, hash: "SHA-256", tls13: true }],
+    [4866, { id: 4866, keyLen: 32, ivLen: 12, hash: "SHA-384", tls13: true }],
+    [4867, { id: 4867, keyLen: 32, ivLen: 12, hash: "SHA-256", tls13: true, chacha: true }],
+    [49199, { id: 49199, keyLen: 16, ivLen: 4, hash: "SHA-256", kex: "ECDHE" }],
+    [49200, { id: 49200, keyLen: 32, ivLen: 4, hash: "SHA-384", kex: "ECDHE" }],
+    [52392, { id: 52392, keyLen: 32, ivLen: 12, hash: "SHA-256", kex: "ECDHE", chacha: true }],
+    [49195, { id: 49195, keyLen: 16, ivLen: 4, hash: "SHA-256", kex: "ECDHE" }],
+    [49196, { id: 49196, keyLen: 32, ivLen: 4, hash: "SHA-384", kex: "ECDHE" }],
+    [52393, { id: 52393, keyLen: 32, ivLen: 12, hash: "SHA-256", kex: "ECDHE", chacha: true }],
+]);
+const GROUPS_BY_ID = new Map([[29, "X25519"], [23, "P-256"]]);
+const SUPPORTED_SIGNATURE_ALGORITHMS = [2052, 2053, 2054, 1025, 1281, 1537, 1027, 1283, 1539];
+
+/** 用任意嵌套数组 / Uint8Array 拼接出 Uint8Array。 */
+function tlsBytes() {
+    const flatten = (values) => Array.from(values).flatMap((value) => {
+        if (value instanceof Uint8Array) return Array.from(value);
+        if (Array.isArray(value)) return flatten(value);
+        return typeof value === "number" ? [value] : [];
+    });
+    return new Uint8Array(flatten(arguments));
+}
+const uint16be = (value) => [(value >> 8) & 255, value & 255];
+const readUint16 = (buffer, offset) => (buffer[offset] << 8) | buffer[offset + 1];
+const readUint24 = (buffer, offset) => (buffer[offset] << 16) | (buffer[offset + 1] << 8) | buffer[offset + 2];
+
+/** 拼接若干 Uint8Array（空块自动跳过）。 */
+function concatBytes() {
+    const list = Array.from(arguments).filter((chunk) => chunk && chunk.length > 0);
+    const total = list.reduce((sum, chunk) => sum + chunk.length, 0);
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of list) {
+        out.set(chunk, offset);
+        offset += chunk.length;
+    }
+    return out;
+}
+
+/** 密码学安全随机字节。 */
+function randomBytes(length) {
+    return crypto.getRandomValues(new Uint8Array(length));
+}
+
+/** 常数时间比较。 */
+function constantTimeEqual(left, right) {
+    if (!left || !right || left.length !== right.length) return false;
+    let diff = 0;
+    for (let i = 0; i < left.length; i += 1) diff |= left[i] ^ right[i];
+    return diff === 0;
+}
+
+/** 哈希输出长度。 */
+function hashByteLength(hash) {
+    if (hash === "SHA-512") return 64;
+    if (hash === "SHA-384") return 48;
+    return 32;
+}
+
+/** HMAC。 */
+async function hmac(hash, key, data) {
+    const cryptoKey = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash }, false, ["sign"]);
+    return new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, data));
+}
+
+/** 摘要。 */
+async function digestBytes(hash, data) {
+    return new Uint8Array(await crypto.subtle.digest(hash, data));
+}
+
+/** TLS 1.2 PRF。 */
+async function tls12Prf(secret, label, seed, length, hash = "SHA-256") {
+    const labelSeed = concatBytes(textEncoder.encode(label), seed);
+    let output = new Uint8Array(0);
+    let currentA = labelSeed;
+    while (output.length < length) {
+        currentA = await hmac(hash, secret, currentA);
+        const block = await hmac(hash, secret, concatBytes(currentA, labelSeed));
+        output = concatBytes(output, block);
+    }
+    return output.slice(0, length);
+}
+
+/** HKDF-Extract。 */
+async function hkdfExtract(hash, salt, inputKeyMaterial) {
+    let realSalt = salt;
+    if (!realSalt || !realSalt.length) realSalt = new Uint8Array(hashByteLength(hash));
+    return hmac(hash, realSalt, inputKeyMaterial);
+}
+
+/** HKDF-Expand（TLS 1.3 的 HKDF-Expand-Label）。 */
+async function hkdfExpandLabel(hash, secret, label, context, length) {
+    const fullLabel = textEncoder.encode(`tls13 ${label}`);
+    const info = tlsBytes(
+        uint16be(length),
+        fullLabel.length,
+        fullLabel,
+        context.length,
+        context,
+    );
+    const hashLen = hashByteLength(hash);
+    const roundCount = Math.ceil(length / hashLen);
+    let output = new Uint8Array(0);
+    let previousBlock = new Uint8Array(0);
+    for (let round = 1; round <= roundCount; round += 1) {
+        previousBlock = await hmac(hash, secret, concatBytes(previousBlock, info, [round]));
+        output = concatBytes(output, previousBlock);
+    }
+    return output.slice(0, length);
+}
+
+/** 生成 ECDH 密钥对与原始公钥。 */
+async function generateKeyShare(group = "P-256") {
+    const algorithm = group === "X25519" ? { name: "X25519" } : { name: "ECDH", namedCurve: group };
+    const keyPair = /** @type {CryptoKeyPair} */ (await crypto.subtle.generateKey(algorithm, true, ["deriveBits"]));
+    const publicKeyRaw = /** @type {ArrayBuffer} */ (await crypto.subtle.exportKey("raw", keyPair.publicKey));
+    return { keyPair, publicKeyRaw: new Uint8Array(publicKeyRaw) };
+}
+
+/** 派生共享密钥。 */
+async function deriveSharedSecret(privateKey, peerPublicKey, group = "P-256") {
+    const algorithm = group === "X25519" ? { name: "X25519" } : { name: "ECDH", namedCurve: group };
+    const peerKey = await crypto.subtle.importKey("raw", peerPublicKey, algorithm, false, []);
+    const bits = group === "P-384" ? 384 : group === "P-521" ? 528 : 256;
+    return new Uint8Array(await crypto.subtle.deriveBits(
+        /** @type {any} */ ({ name: algorithm.name, public: peerKey }),
+        privateKey,
+        bits,
+    ));
+}
+
+/** 导入 AES-GCM 密钥。 */
+async function importAesGcmKey(key, usages) {
+    return crypto.subtle.importKey("raw", key, { name: "AES-GCM" }, false, usages);
+}
+
+/** AES-GCM 加密。 */
+async function aesGcmEncryptWithKey(cryptoKey, initializationVector, plaintext, additionalData) {
+    return new Uint8Array(await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv: initializationVector, additionalData, tagLength: 128 },
+        cryptoKey,
+        plaintext,
+    ));
+}
+
+/** AES-GCM 解密。 */
+async function aesGcmDecryptWithKey(cryptoKey, initializationVector, ciphertext, additionalData) {
+    return new Uint8Array(await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: initializationVector, additionalData, tagLength: 128 },
+        cryptoKey,
+        ciphertext,
+    ));
+}
+
+/** 32 位循环左移。 */
+function rotateLeft32(value, bits) {
+    return ((value << bits) | (value >>> (32 - bits))) >>> 0;
+}
+
+/** ChaCha20 四分之一轮函数。 */
+function chachaQuarterRound(state, indexA, indexB, indexC, indexD) {
+    state[indexA] = (state[indexA] + state[indexB]) >>> 0;
+    state[indexD] = rotateLeft32(state[indexD] ^ state[indexA], 16);
+    state[indexC] = (state[indexC] + state[indexD]) >>> 0;
+    state[indexB] = rotateLeft32(state[indexB] ^ state[indexC], 12);
+    state[indexA] = (state[indexA] + state[indexB]) >>> 0;
+    state[indexD] = rotateLeft32(state[indexD] ^ state[indexA], 8);
+    state[indexC] = (state[indexC] + state[indexD]) >>> 0;
+    state[indexB] = rotateLeft32(state[indexB] ^ state[indexC], 7);
+}
+
+/** ChaCha20 块函数（64 字节）。 */
+function chacha20Block(key, counter, nonce) {
+    const state = new Uint32Array(16);
+    state[0] = 1634760805;
+    state[1] = 857760878;
+    state[2] = 2036477234;
+    state[3] = 1797285236;
+    const keyView = new DataView(key.buffer, key.byteOffset, key.byteLength);
+    for (let wordIndex = 0; wordIndex < 8; wordIndex += 1) {
+        state[4 + wordIndex] = keyView.getUint32(4 * wordIndex, true);
+    }
+    state[12] = counter;
+    const nonceView = new DataView(nonce.buffer, nonce.byteOffset, nonce.byteLength);
+    state[13] = nonceView.getUint32(0, true);
+    state[14] = nonceView.getUint32(4, true);
+    state[15] = nonceView.getUint32(8, true);
+    const workingState = new Uint32Array(state);
+    for (let round = 0; round < 10; round += 1) {
+        chachaQuarterRound(workingState, 0, 4, 8, 12);
+        chachaQuarterRound(workingState, 1, 5, 9, 13);
+        chachaQuarterRound(workingState, 2, 6, 10, 14);
+        chachaQuarterRound(workingState, 3, 7, 11, 15);
+        chachaQuarterRound(workingState, 0, 5, 10, 15);
+        chachaQuarterRound(workingState, 1, 6, 11, 12);
+        chachaQuarterRound(workingState, 2, 7, 8, 13);
+        chachaQuarterRound(workingState, 3, 4, 9, 14);
+    }
+    for (let wordIndex = 0; wordIndex < 16; wordIndex += 1) {
+        workingState[wordIndex] = (workingState[wordIndex] + state[wordIndex]) >>> 0;
+    }
+    return new Uint8Array(workingState.buffer.slice(0));
+}
+
+/** ChaCha20 流加密 / 解密。 */
+function chacha20Xor(key, nonce, data) {
+    const output = new Uint8Array(data.length);
+    let counter = 1;
+    for (let offset = 0; offset < data.length; offset += 64) {
+        const block = chacha20Block(key, counter, nonce);
+        counter += 1;
+        const blockLength = Math.min(64, data.length - offset);
+        for (let index = 0; index < blockLength; index += 1) {
+            output[offset + index] = data[offset + index] ^ block[index];
+        }
+    }
+    return output;
+}
+
+/** Poly1305 MAC。 */
+function poly1305Mac(key, message) {
+    const clamped = new Uint8Array(key.slice(0, 16));
+    clamped[3] &= 15;
+    clamped[7] &= 15;
+    clamped[11] &= 15;
+    clamped[15] &= 15;
+    clamped[4] &= 252;
+    clamped[8] &= 252;
+    clamped[12] &= 252;
+    const sKey = key.slice(16, 32);
+    const rKey = clamped;
+    let accumulator = [0n, 0n, 0n, 0n, 0n];
+    const rLimbs = [
+        0x3ffffffn & BigInt((rKey[0] | (rKey[1] << 8) | (rKey[2] << 16) | (rKey[3] << 24)) >>> 0),
+        0x3ffffffn & BigInt(((rKey[3] >> 2) | (rKey[4] << 6) | (rKey[5] << 14) | (rKey[6] << 22)) >>> 0),
+        0x3ffffffn & BigInt(((rKey[6] >> 4) | (rKey[7] << 4) | (rKey[8] << 12) | (rKey[9] << 20)) >>> 0),
+        0x3ffffffn & BigInt(((rKey[9] >> 6) | (rKey[10] << 2) | (rKey[11] << 10) | (rKey[12] << 18)) >>> 0),
+        0x3ffffffn & BigInt((rKey[13] | (rKey[14] << 8) | (rKey[15] << 16)) >>> 0),
+    ];
+    for (let offset = 0; offset < message.length; offset += 16) {
+        const chunk = message.slice(offset, offset + 16);
+        const paddedChunk = new Uint8Array(17);
+        paddedChunk.set(chunk);
+        paddedChunk[chunk.length] = 1;
+        accumulator[0] += BigInt((paddedChunk[0] | (paddedChunk[1] << 8) | (paddedChunk[2] << 16) | ((3 & paddedChunk[3]) << 24)) >>> 0);
+        accumulator[1] += BigInt(((paddedChunk[3] >> 2) | (paddedChunk[4] << 6) | (paddedChunk[5] << 14) | ((15 & paddedChunk[6]) << 22)) >>> 0);
+        accumulator[2] += BigInt(((paddedChunk[6] >> 4) | (paddedChunk[7] << 4) | (paddedChunk[8] << 12) | ((63 & paddedChunk[9]) << 20)) >>> 0);
+        accumulator[3] += BigInt(((paddedChunk[9] >> 6) | (paddedChunk[10] << 2) | (paddedChunk[11] << 10) | (paddedChunk[12] << 18)) >>> 0);
+        accumulator[4] += BigInt((paddedChunk[13] | (paddedChunk[14] << 8) | (paddedChunk[15] << 16) | (paddedChunk[16] << 24)) >>> 0);
+        const product = [0n, 0n, 0n, 0n, 0n];
+        for (let accIndex = 0; accIndex < 5; accIndex += 1) {
+            for (let rIndex = 0; rIndex < 5; rIndex += 1) {
+                const limbIndex = accIndex + rIndex;
+                if (limbIndex < 5) product[limbIndex] += accumulator[accIndex] * rLimbs[rIndex];
+                else product[limbIndex - 5] += accumulator[accIndex] * rLimbs[rIndex] * 5n;
+            }
+        }
+        let carry = 0n;
+        for (let index = 0; index < 5; index += 1) {
+            product[index] += carry;
+            accumulator[index] = 0x3ffffffn & product[index];
+            carry = product[index] >> 26n;
+        }
+        accumulator[0] += 5n * carry;
+        carry = accumulator[0] >> 26n;
+        accumulator[0] &= 0x3ffffffn;
+        accumulator[1] += carry;
+    }
+    let tagValue = accumulator[0]
+        | (accumulator[1] << 26n)
+        | (accumulator[2] << 52n)
+        | (accumulator[3] << 78n)
+        | (accumulator[4] << 104n);
+    const sInt = sKey.reduce((total, byte, index) => total + (BigInt(byte) << BigInt(8 * index)), 0n);
+    tagValue = (tagValue + sInt) & ((1n << 128n) - 1n);
+    const tag = new Uint8Array(16);
+    for (let index = 0; index < 16; index += 1) tag[index] = Number((tagValue >> BigInt(8 * index)) & 0xffn);
+    return tag;
+}
+
+/** ChaCha20-Poly1305 加密（返回 ciphertext + tag）。 */
+function chacha20Poly1305Encrypt(key, nonce, plaintext, additionalData) {
+    const polyKey = chacha20Block(key, 0, nonce).slice(0, 32);
+    const ciphertext = chacha20Xor(key, nonce, plaintext);
+    const aadPadding = (16 - (additionalData.length % 16)) % 16;
+    const ciphertextPadding = (16 - (ciphertext.length % 16)) % 16;
+    const macData = new Uint8Array(additionalData.length + aadPadding + ciphertext.length + ciphertextPadding + 16);
+    macData.set(additionalData, 0);
+    macData.set(ciphertext, additionalData.length + aadPadding);
+    const lengthView = new DataView(macData.buffer, additionalData.length + aadPadding + ciphertext.length + ciphertextPadding);
+    lengthView.setBigUint64(0, BigInt(additionalData.length), true);
+    lengthView.setBigUint64(8, BigInt(ciphertext.length), true);
+    const tag = poly1305Mac(polyKey, macData);
+    return concatBytes(ciphertext, tag);
+}
+
+/** ChaCha20-Poly1305 解密（校验 tag）。 */
+function chacha20Poly1305Decrypt(key, nonce, ciphertext, additionalData) {
+    if (ciphertext.length < 16) throw new Error("Ciphertext too short");
+    const tag = ciphertext.slice(-16);
+    const encryptedData = ciphertext.slice(0, -16);
+    const polyKey = chacha20Block(key, 0, nonce).slice(0, 32);
+    const aadPadding = (16 - (additionalData.length % 16)) % 16;
+    const ciphertextPadding = (16 - (encryptedData.length % 16)) % 16;
+    const macData = new Uint8Array(additionalData.length + aadPadding + encryptedData.length + ciphertextPadding + 16);
+    macData.set(additionalData, 0);
+    macData.set(encryptedData, additionalData.length + aadPadding);
+    const lengthView = new DataView(macData.buffer, additionalData.length + aadPadding + encryptedData.length + ciphertextPadding);
+    lengthView.setBigUint64(0, BigInt(additionalData.length), true);
+    lengthView.setBigUint64(8, BigInt(encryptedData.length), true);
+    const expectedTag = poly1305Mac(polyKey, macData);
+    let diff = 0;
+    for (let index = 0; index < 16; index += 1) diff |= tag[index] ^ expectedTag[index];
+    if (diff !== 0) throw new Error("ChaCha20-Poly1305 authentication failed");
+    return chacha20Xor(key, nonce, encryptedData);
+}
+
+/** 构造 TLS 记录。 */
+function buildTlsRecord(contentType, fragment, version = TLS_VERSION_12) {
+    const data = toUint8Array(fragment);
+    const record = new Uint8Array(5 + data.byteLength);
+    record[0] = contentType;
+    record[1] = (version >> 8) & 255;
+    record[2] = version & 255;
+    record[3] = (data.byteLength >> 8) & 255;
+    record[4] = data.byteLength & 255;
+    record.set(data, 5);
+    return record;
+}
+
+/** 构造握手消息（1 字节类型 + 3 字节长度 + body）。 */
+function buildHandshakeMessage(handshakeType, body) {
+    const length = body.length;
+    return tlsBytes(handshakeType, [length >> 16 & 255, (length >> 8) & 255, length & 255], body);
+}
+
+/** TLS 记录解析器。 */
+class TlsRecordParser {
+    constructor() {
+        this.buffer = new Uint8Array(0);
+    }
+
+    feed(chunk) {
+        const bytes = toUint8Array(chunk);
+        this.buffer = this.buffer.length ? concatBytes(this.buffer, bytes) : bytes;
+    }
+
+    next() {
+        if (this.buffer.length < 5) return null;
+        const contentType = this.buffer[0];
+        const version = readUint16(this.buffer, 1);
+        const length = readUint16(this.buffer, 3);
+        if (this.buffer.length < 5 + length) return null;
+        const fragment = this.buffer.subarray(5, 5 + length);
+        this.buffer = this.buffer.subarray(5 + length);
+        return { type: contentType, version, length, fragment };
+    }
+}
+
+/** TLS 握手消息解析器。 */
+class TlsHandshakeParser {
+    constructor() {
+        this.buffer = new Uint8Array(0);
+    }
+
+    feed(chunk) {
+        const bytes = toUint8Array(chunk);
+        this.buffer = this.buffer.length ? concatBytes(this.buffer, bytes) : bytes;
+    }
+
+    next() {
+        if (this.buffer.length < 4) return null;
+        const handshakeType = this.buffer[0];
+        const length = readUint24(this.buffer, 1);
+        if (this.buffer.length < 4 + length) return null;
+        const body = this.buffer.subarray(4, 4 + length);
+        const raw = this.buffer.subarray(0, 4 + length);
+        this.buffer = this.buffer.subarray(4 + length);
+        return { type: handshakeType, length, body, raw };
+    }
+}
+
+/** 解析 ServerHello（含 supported_versions / key_share / ALPN 扩展）。 */
+function parseServerHello(body) {
+    let offset = 0;
+    const legacyVersion = readUint16(body, offset);
+    offset += 2;
+    const serverRandom = body.slice(offset, offset + 32);
+    offset += 32;
+    const sessionIdLength = body[offset];
+    offset += 1;
+    const sessionId = body.slice(offset, offset + sessionIdLength);
+    offset += sessionIdLength;
+    const cipherSuite = readUint16(body, offset);
+    offset += 2;
+    const compression = body[offset];
+    offset += 1;
+    let selectedVersion = legacyVersion;
+    let keyShare = null;
+    let alpn = null;
+    if (offset < body.length) {
+        const extensionsLength = readUint16(body, offset);
+        offset += 2;
+        const extensionsEnd = offset + extensionsLength;
+        while (offset + 4 <= extensionsEnd) {
+            const extensionType = readUint16(body, offset);
+            offset += 2;
+            const extensionLength = readUint16(body, offset);
+            offset += 2;
+            const extensionData = body.slice(offset, offset + extensionLength);
+            offset += extensionLength;
+            if (extensionType === EXT_SUPPORTED_VERSIONS && extensionLength >= 2) {
+                selectedVersion = readUint16(extensionData, 0);
+            } else if (extensionType === EXT_KEY_SHARE && extensionLength >= 4) {
+                const group = readUint16(extensionData, 0);
+                const keyLength = readUint16(extensionData, 2);
+                keyShare = { group, key: extensionData.slice(4, 4 + keyLength) };
+            } else if (extensionType === EXT_APPLICATION_LAYER_PROTOCOL_NEGOTIATION && extensionLength >= 3) {
+                alpn = textDecoder.decode(extensionData.slice(3, 3 + extensionData[2]));
+            }
+        }
+    }
+    const helloRetryRequestRandom = new Uint8Array([
+        207, 33, 173, 116, 229, 154, 97, 17, 190, 29, 140, 2, 30, 101, 184, 145,
+        194, 162, 17, 22, 122, 187, 140, 94, 7, 158, 9, 226, 200, 168, 51, 156,
+    ]);
+    return {
+        version: legacyVersion,
+        serverRandom,
+        sessionId,
+        cipherSuite,
+        compression,
+        selectedVersion,
+        keyShare,
+        alpn,
+        isHRR: constantTimeEqual(serverRandom, helloRetryRequestRandom),
+        isTls13: selectedVersion === TLS_VERSION_13,
+    };
+}
+
+/** 解析 TLS 1.2 ServerKeyExchange（ECDHE）。 */
+function parseServerKeyExchange(body) {
+    let offset = 1;
+    const namedCurve = readUint16(body, offset);
+    offset += 2;
+    const keyLength = body[offset];
+    offset += 1;
+    return { namedCurve, serverPublicKey: body.slice(offset, offset + keyLength) };
+}
+
+/** 从 Certificate 消息里取叶子证书（原始 DER）。 */
+function extractLeafCertificate(body, hasContext = 0) {
+    let offset = 0;
+    if (hasContext) {
+        const contextLength = body[offset];
+        offset += 1 + contextLength;
+    }
+    if (offset + 3 > body.length) return null;
+    const certificateListLength = readUint24(body, offset);
+    offset += 3;
+    if (!certificateListLength || offset + 3 > body.length) return null;
+    const certificateLength = readUint24(body, offset);
+    offset += 3;
+    return certificateLength ? body.slice(offset, offset + certificateLength) : null;
+}
+
+/** 解析 EncryptedExtensions（只取 ALPN）。 */
+function parseEncryptedExtensions(body) {
+    const parsed = { alpn: null };
+    let offset = 2;
+    const extensionsEnd = 2 + readUint16(body, 0);
+    while (offset + 4 <= extensionsEnd) {
+        const extensionType = readUint16(body, offset);
+        offset += 2;
+        const extensionLength = readUint16(body, offset);
+        offset += 2;
+        if (extensionType === EXT_APPLICATION_LAYER_PROTOCOL_NEGOTIATION && extensionLength >= 3) {
+            const protocolLength = body[offset + 2];
+            if (protocolLength > 0 && offset + 3 + protocolLength <= offset + extensionLength) {
+                parsed.alpn = textDecoder.decode(body.slice(offset + 3, offset + 3 + protocolLength));
+            }
+        }
+        offset += extensionLength;
+    }
+    return parsed;
+}
+
+/** 构造 ClientHello。 */
+function buildClientHello(clientRandom, serverName, keyShares, {
+    tls13: enableTls13 = true,
+    tls12: enableTls12 = true,
+    alpn = null,
+    chacha = true,
+} = {}) {
+    const cipherIds = [];
+    if (enableTls13) cipherIds.push(4865, 4866, ...(chacha ? [4867] : []));
+    if (enableTls12) cipherIds.push(49199, 49200, 49195, 49196, ...(chacha ? [52392, 52393] : []));
+    const cipherBytes = tlsBytes(...cipherIds.flatMap(uint16be));
+    const extensions = [tlsBytes(255, 1, 0, 1, 0)];
+    if (serverName) {
+        const serverNameBytes = textEncoder.encode(serverName);
+        const serverNameList = tlsBytes(0, uint16be(serverNameBytes.length), serverNameBytes);
+        extensions.push(tlsBytes(uint16be(EXT_SERVER_NAME), uint16be(serverNameList.length + 2), uint16be(serverNameList.length), serverNameList));
+    }
+    extensions.push(tlsBytes(uint16be(EXT_EC_POINT_FORMATS), 0, 2, 1, 0));
+    extensions.push(tlsBytes(uint16be(EXT_SUPPORTED_GROUPS), 0, 6, 0, 4, 0, 29, 0, 23));
+    const signatureBytes = tlsBytes(...SUPPORTED_SIGNATURE_ALGORITHMS.flatMap(uint16be));
+    extensions.push(tlsBytes(uint16be(EXT_SIGNATURE_ALGORITHMS), uint16be(signatureBytes.length + 2), uint16be(signatureBytes.length), signatureBytes));
+    const protocols = Array.isArray(alpn) ? alpn.filter(Boolean) : alpn ? [alpn] : [];
+    if (protocols.length) {
+        const alpnBytes = concatBytes(...protocols.map((protocol) => {
+            const protocolBytes = textEncoder.encode(protocol);
+            return tlsBytes(protocolBytes.length, protocolBytes);
+        }));
+        extensions.push(tlsBytes(uint16be(EXT_APPLICATION_LAYER_PROTOCOL_NEGOTIATION), uint16be(alpnBytes.length + 2), uint16be(alpnBytes.length), alpnBytes));
+    }
+    if (enableTls13 && keyShares) {
+        let keyShareBytes;
+        extensions.push(enableTls12
+            ? tlsBytes(uint16be(EXT_SUPPORTED_VERSIONS), 0, 5, 4, 3, 4, 3, 3)
+            : tlsBytes(uint16be(EXT_SUPPORTED_VERSIONS), 0, 3, 2, 3, 4));
+        extensions.push(tlsBytes(uint16be(EXT_PSK_KEY_EXCHANGE_MODES), 0, 2, 1, 1));
+        if (keyShares.x25519 && keyShares.p256) {
+            keyShareBytes = concatBytes(
+                tlsBytes(0, 29, uint16be(keyShares.x25519.length), keyShares.x25519),
+                tlsBytes(0, 23, uint16be(keyShares.p256.length), keyShares.p256),
+            );
+        } else if (keyShares.x25519) {
+            keyShareBytes = tlsBytes(0, 29, uint16be(keyShares.x25519.length), keyShares.x25519);
+        } else if (keyShares.p256) {
+            keyShareBytes = tlsBytes(0, 23, uint16be(keyShares.p256.length), keyShares.p256);
+        } else {
+            if (!(keyShares instanceof Uint8Array)) throw new Error("Invalid keyShares");
+            keyShareBytes = tlsBytes(0, 23, uint16be(keyShares.length), keyShares);
+        }
+        extensions.push(tlsBytes(uint16be(EXT_KEY_SHARE), uint16be(keyShareBytes.length + 2), uint16be(keyShareBytes.length), keyShareBytes));
+    }
+    const extensionsBytes = concatBytes(...extensions);
+    return buildHandshakeMessage(
+        HANDSHAKE_TYPE_CLIENT_HELLO,
+        tlsBytes(
+            uint16be(TLS_VERSION_12),
+            clientRandom,
+            0,
+            uint16be(cipherBytes.length),
+            cipherBytes,
+            1,
+            0,
+            uint16be(extensionsBytes.length),
+            extensionsBytes,
+        ),
+    );
+}
+
+/** 64 位大端序列号字节。 */
+const uint64be = (sequenceNumber) => {
+    const bytes = new Uint8Array(8);
+    new DataView(bytes.buffer).setBigUint64(0, sequenceNumber, false);
+    return bytes;
+};
+
+/** 把序列号异或进 IV 末尾 8 字节（TLS 1.3 nonce）。 */
+const xorSequenceIntoIv = (initializationVector, sequenceNumber) => {
+    const nonce = initializationVector.slice();
+    const sequenceBytes = uint64be(sequenceNumber);
+    for (let index = 0; index < 8; index += 1) {
+        nonce[nonce.length - 8 + index] ^= sequenceBytes[index];
+    }
+    return nonce;
+};
+
+/** 由流量密钥派生 key / iv。 */
+const deriveTrafficKeys = (hash, secret, keyLen, ivLen) => Promise.all([
+    hkdfExpandLabel(hash, secret, "key", EMPTY_BYTES, keyLen),
+    hkdfExpandLabel(hash, secret, "iv", EMPTY_BYTES, ivLen),
+]);
+
+/**
+ * 极简 TLS 客户端（TLS 1.3 / 1.2）。socket 需提供 readable / writable / close。
+ * options: {serverName, tls13, tls12, alpn, allowChacha, timeout, insecure}
+ * 证书处理：acceptCertificate 只检查非空并记录，不校验证书链；insecure 仅标记调用方意图。
+ */
+class TlsClient {
+    constructor(socket, options = {}) {
+        this.socket = socket;
+        this.serverName = options.serverName || "";
+        this.supportTls13 = options.tls13 !== false;
+        this.supportTls12 = options.tls12 !== false;
+        if (!this.supportTls13 && !this.supportTls12) throw new Error("At least one TLS version must be enabled");
+        this.alpnProtocols = Array.isArray(options.alpn) ? options.alpn : options.alpn ? [options.alpn] : null;
+        this.allowChacha = options.allowChacha !== false;
+        this.timeout = options.timeout ?? 30000;
+        this.insecure = options.insecure === true;
+        this.clientRandom = randomBytes(32);
+        this.serverRandom = null;
+        this.handshakeChunks = [];
+        this.handshakeComplete = false;
+        this.negotiatedAlpn = null;
+        this.cipherSuite = null;
+        this.cipherConfig = null;
+        this.isTls13 = false;
+        this.masterSecret = null;
+        this.handshakeSecret = null;
+        this.clientWriteKey = null;
+        this.serverWriteKey = null;
+        this.clientWriteIv = null;
+        this.serverWriteIv = null;
+        this.clientHandshakeKey = null;
+        this.serverHandshakeKey = null;
+        this.clientHandshakeIv = null;
+        this.serverHandshakeIv = null;
+        this.clientAppKey = null;
+        this.serverAppKey = null;
+        this.clientAppIv = null;
+        this.serverAppIv = null;
+        this.clientWriteCryptoKey = null;
+        this.serverWriteCryptoKey = null;
+        this.clientHandshakeCryptoKey = null;
+        this.serverHandshakeCryptoKey = null;
+        this.clientAppCryptoKey = null;
+        this.serverAppCryptoKey = null;
+        this.clientSeqNum = 0n;
+        this.serverSeqNum = 0n;
+        this.recordParser = new TlsRecordParser();
+        this.handshakeParser = new TlsHandshakeParser();
+        this.keyPairs = new Map();
+        this.ecdhKeyPair = null;
+        this.sawCert = false;
+    }
+
+    recordHandshake(chunk) {
+        this.handshakeChunks.push(chunk);
+    }
+
+    transcript() {
+        return this.handshakeChunks.length === 1 ? this.handshakeChunks[0] : concatBytes(...this.handshakeChunks);
+    }
+
+    getCipherConfig(cipherSuite) {
+        return CIPHER_SUITES_BY_ID.get(cipherSuite) || null;
+    }
+
+    async readChunk(reader) {
+        if (!this.timeout) return reader.read();
+        let timer = null;
+        try {
+            return await Promise.race([
+                reader.read(),
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(new Error("TLS read timeout")), this.timeout);
+                }),
+            ]);
+        } finally {
+            if (timer !== null) clearTimeout(timer);
+        }
+    }
+
+    async readRecordsUntil(reader, predicate, closedError) {
+        while (true) {
+            let record;
+            while ((record = this.recordParser.next())) {
+                if (await predicate(record)) return;
+            }
+            const { value, done } = await this.readChunk(reader);
+            if (done) throw new Error(closedError);
+            this.recordParser.feed(value);
+        }
+    }
+
+    async readHandshakeUntil(reader, predicate, closedError) {
+        let message;
+        while ((message = this.handshakeParser.next())) {
+            if (await predicate(message)) return;
+        }
+        return this.readRecordsUntil(reader, async (record) => {
+            if (record.type === CONTENT_TYPE_ALERT) {
+                if (shouldIgnoreTlsAlert(record.fragment)) return;
+                throw new Error(`TLS Alert: ${record.fragment[1]}`);
+            }
+            if (record.type === CONTENT_TYPE_HANDSHAKE) {
+                this.handshakeParser.feed(record.fragment);
+                let inner;
+                while ((inner = this.handshakeParser.next())) {
+                    if (await predicate(inner)) return 1;
+                }
+            }
+        }, closedError);
+    }
+
+    /**
+     * 接收并“接受”证书：只检查非空并记录 sawCert，不校验证书链。
+     * 本实现始终不校验证书链（与 demo 行为一致）；this.insecure 仅反映调用方意图。
+     */
+    async acceptCertificate(certificate) {
+        if (!certificate || !certificate.length) throw new Error("Empty certificate");
+        this.sawCert = true;
+    }
+
+    async handshake() {
+        const [p256Share, x25519Share] = await Promise.all([
+            generateKeyShare("P-256"),
+            generateKeyShare("X25519"),
+        ]);
+        this.keyPairs = new Map([[23, p256Share], [29, x25519Share]]);
+        this.ecdhKeyPair = p256Share.keyPair;
+        const reader = this.socket.readable.getReader();
+        const writer = this.socket.writable.getWriter();
+        try {
+            const clientHello = buildClientHello(
+                this.clientRandom,
+                this.serverName,
+                { x25519: x25519Share.publicKeyRaw, p256: p256Share.publicKeyRaw },
+                {
+                    tls13: this.supportTls13,
+                    tls12: this.supportTls12,
+                    alpn: this.alpnProtocols,
+                    chacha: this.allowChacha,
+                },
+            );
+            this.recordHandshake(clientHello);
+            await writer.write(buildTlsRecord(CONTENT_TYPE_HANDSHAKE, clientHello, TLS_VERSION_10));
+            const serverHello = await this.receiveServerHello(reader);
+            if (serverHello.isHRR) throw new Error("HelloRetryRequest is not supported by TLSClientMini");
+            if (serverHello.keyShare?.group && this.keyPairs.has(serverHello.keyShare.group)) {
+                const selectedKeyPair = this.keyPairs.get(serverHello.keyShare.group);
+                this.ecdhKeyPair = selectedKeyPair.keyPair;
+            }
+            if (serverHello.isTls13) await this.handshakeTls13(reader, writer, serverHello);
+            else await this.handshakeTls12(reader, writer);
+            this.handshakeComplete = true;
+        } finally {
+            reader.releaseLock();
+            writer.releaseLock();
+        }
+    }
+
+    async receiveServerHello(reader) {
+        while (true) {
+            const { value, done } = await this.readChunk(reader);
+            if (done) throw new Error("Connection closed waiting for ServerHello");
+            this.recordParser.feed(value);
+            let record;
+            while ((record = this.recordParser.next())) {
+                if (record.type === CONTENT_TYPE_ALERT) {
+                    if (shouldIgnoreTlsAlert(record.fragment)) continue;
+                    throw new Error(`TLS Alert: level=${record.fragment[0]}, desc=${record.fragment[1]}`);
+                }
+                if (record.type !== CONTENT_TYPE_HANDSHAKE) continue;
+                this.handshakeParser.feed(record.fragment);
+                let message;
+                while ((message = this.handshakeParser.next())) {
+                    if (message.type !== HANDSHAKE_TYPE_SERVER_HELLO) continue;
+                    this.recordHandshake(message.raw);
+                    const serverHello = parseServerHello(message.body);
+                    this.serverRandom = serverHello.serverRandom;
+                    this.cipherSuite = serverHello.cipherSuite;
+                    this.cipherConfig = this.getCipherConfig(serverHello.cipherSuite);
+                    this.isTls13 = serverHello.isTls13;
+                    this.negotiatedAlpn = serverHello.alpn || null;
+                    if (!this.cipherConfig) throw new Error(`Unsupported cipher suite: 0x${serverHello.cipherSuite.toString(16)}`);
+                    return serverHello;
+                }
+            }
+        }
+    }
+
+    async handshakeTls12(reader, writer) {
+        /** @type {{ namedCurve: number, serverPublicKey: Uint8Array } | null} */
+        let serverKeyExchange = null;
+        let clientCertRequested = false;
+        await this.readHandshakeUntil(reader, async (message) => {
+            switch (message.type) {
+                case HANDSHAKE_TYPE_CERTIFICATE: {
+                    this.recordHandshake(message.raw);
+                    const certificate = extractLeafCertificate(message.body, 1);
+                    if (!certificate) throw new Error("Missing TLS 1.2 certificate");
+                    await this.acceptCertificate(certificate);
+                    break;
+                }
+                case HANDSHAKE_TYPE_SERVER_KEY_EXCHANGE:
+                    this.recordHandshake(message.raw);
+                    serverKeyExchange = parseServerKeyExchange(message.body);
+                    break;
+                case HANDSHAKE_TYPE_SERVER_HELLO_DONE:
+                    this.recordHandshake(message.raw);
+                    return 1;
+                case HANDSHAKE_TYPE_CERTIFICATE_REQUEST:
+                    this.recordHandshake(message.raw);
+                    clientCertRequested = true;
+                    break;
+                default:
+                    this.recordHandshake(message.raw);
+            }
+            return undefined;
+        }, "Connection closed during TLS 1.2 handshake");
+        if (!this.sawCert) throw new Error("Missing TLS 1.2 leaf certificate");
+        const serverKeyExchangeData = /** @type {{ namedCurve: number, serverPublicKey: Uint8Array } | null} */ (serverKeyExchange);
+        if (!serverKeyExchangeData) throw new Error("Missing TLS 1.2 ServerKeyExchange");
+        const curveName = GROUPS_BY_ID.get(serverKeyExchangeData.namedCurve);
+        if (!curveName) throw new Error(`Unsupported named curve: 0x${serverKeyExchangeData.namedCurve.toString(16)}`);
+        const keyShare = this.keyPairs.get(serverKeyExchangeData.namedCurve);
+        if (!keyShare) throw new Error(`Missing key pair for curve: 0x${serverKeyExchangeData.namedCurve.toString(16)}`);
+        const preMasterSecret = await deriveSharedSecret(keyShare.keyPair.privateKey, serverKeyExchangeData.serverPublicKey, curveName);
+        const clientKeyExchange = buildHandshakeMessage(
+            HANDSHAKE_TYPE_CLIENT_KEY_EXCHANGE,
+            tlsBytes(keyShare.publicKeyRaw.length, keyShare.publicKeyRaw),
+        );
+        if (clientCertRequested) {
+            const emptyCertificate = buildHandshakeMessage(HANDSHAKE_TYPE_CERTIFICATE, tlsBytes(0, 0, 0));
+            this.recordHandshake(emptyCertificate);
+            await writer.write(buildTlsRecord(CONTENT_TYPE_HANDSHAKE, emptyCertificate));
+        }
+        this.recordHandshake(clientKeyExchange);
+        const hashName = this.cipherConfig.hash;
+        this.masterSecret = await tls12Prf(preMasterSecret, "master secret", concatBytes(this.clientRandom, this.serverRandom), 48, hashName);
+        const keyLen = this.cipherConfig.keyLen;
+        const ivLen = this.cipherConfig.ivLen;
+        const keyBlock = await tls12Prf(
+            this.masterSecret,
+            "key expansion",
+            concatBytes(this.serverRandom, this.clientRandom),
+            2 * keyLen + 2 * ivLen,
+            hashName,
+        );
+        this.clientWriteKey = keyBlock.slice(0, keyLen);
+        this.serverWriteKey = keyBlock.slice(keyLen, 2 * keyLen);
+        this.clientWriteIv = keyBlock.slice(2 * keyLen, 2 * keyLen + ivLen);
+        this.serverWriteIv = keyBlock.slice(2 * keyLen + ivLen, 2 * keyLen + 2 * ivLen);
+        if (!this.cipherConfig.chacha) {
+            [this.clientWriteCryptoKey, this.serverWriteCryptoKey] = await Promise.all([
+                importAesGcmKey(this.clientWriteKey, ["encrypt"]),
+                importAesGcmKey(this.serverWriteKey, ["decrypt"]),
+            ]);
+        }
+        await writer.write(buildTlsRecord(CONTENT_TYPE_HANDSHAKE, clientKeyExchange));
+        await writer.write(buildTlsRecord(CONTENT_TYPE_CHANGE_CIPHER_SPEC, tlsBytes(1)));
+        const clientVerifyData = await tls12Prf(this.masterSecret, "client finished", await digestBytes(hashName, this.transcript()), 12, hashName);
+        const finishedMessage = buildHandshakeMessage(HANDSHAKE_TYPE_FINISHED, clientVerifyData);
+        this.recordHandshake(finishedMessage);
+        await writer.write(buildTlsRecord(CONTENT_TYPE_HANDSHAKE, await this.encryptTls12(finishedMessage, CONTENT_TYPE_HANDSHAKE)));
+        let sawChangeCipherSpec = false;
+        await this.readRecordsUntil(reader, async (record) => {
+            if (record.type === CONTENT_TYPE_ALERT) {
+                if (shouldIgnoreTlsAlert(record.fragment)) return;
+                throw new Error(`TLS Alert: ${record.fragment[1]}`);
+            }
+            if (record.type === CONTENT_TYPE_CHANGE_CIPHER_SPEC) {
+                sawChangeCipherSpec = true;
+                return;
+            }
+            if (record.type !== CONTENT_TYPE_HANDSHAKE || !sawChangeCipherSpec) return;
+            const decrypted = await this.decryptTls12(record.fragment, CONTENT_TYPE_HANDSHAKE);
+            if (decrypted[0] !== HANDSHAKE_TYPE_FINISHED) return;
+            const verifyLength = readUint24(decrypted, 1);
+            const verifyData = decrypted.slice(4, 4 + verifyLength);
+            const expectedVerifyData = await tls12Prf(this.masterSecret, "server finished", await digestBytes(hashName, this.transcript()), 12, hashName);
+            if (!constantTimeEqual(verifyData, expectedVerifyData)) throw new Error("TLS 1.2 server Finished verify failed");
+            return 1;
+        }, "Connection closed waiting for TLS 1.2 Finished");
+    }
+
+    async handshakeTls13(reader, writer, serverHello) {
+        const groupName = GROUPS_BY_ID.get(serverHello.keyShare?.group);
+        if (!groupName || !serverHello.keyShare?.key?.length) throw new Error("Missing TLS 1.3 key_share");
+        const hashName = this.cipherConfig.hash;
+        const hashLen = hashByteLength(hashName);
+        const keyLen = this.cipherConfig.keyLen;
+        const ivLen = this.cipherConfig.ivLen;
+        const sharedSecret = await deriveSharedSecret(this.ecdhKeyPair.privateKey, serverHello.keyShare.key, groupName);
+        const earlySecret = await hkdfExtract(hashName, null, new Uint8Array(hashLen));
+        const derivedSecret = await hkdfExpandLabel(hashName, earlySecret, "derived", await digestBytes(hashName, EMPTY_BYTES), hashLen);
+        this.handshakeSecret = await hkdfExtract(hashName, derivedSecret, sharedSecret);
+        const transcriptHash = await digestBytes(hashName, this.transcript());
+        const clientHandshakeTrafficSecret = await hkdfExpandLabel(hashName, this.handshakeSecret, "c hs traffic", transcriptHash, hashLen);
+        const serverHandshakeTrafficSecret = await hkdfExpandLabel(hashName, this.handshakeSecret, "s hs traffic", transcriptHash, hashLen);
+        [this.clientHandshakeKey, this.clientHandshakeIv] = await deriveTrafficKeys(hashName, clientHandshakeTrafficSecret, keyLen, ivLen);
+        [this.serverHandshakeKey, this.serverHandshakeIv] = await deriveTrafficKeys(hashName, serverHandshakeTrafficSecret, keyLen, ivLen);
+        if (!this.cipherConfig.chacha) {
+            [this.clientHandshakeCryptoKey, this.serverHandshakeCryptoKey] = await Promise.all([
+                importAesGcmKey(this.clientHandshakeKey, ["encrypt"]),
+                importAesGcmKey(this.serverHandshakeKey, ["decrypt"]),
+            ]);
+        }
+        const serverFinishedKey = await hkdfExpandLabel(hashName, serverHandshakeTrafficSecret, "finished", EMPTY_BYTES, hashLen);
+        let serverFinishedReceived = false;
+        let clientCertRequested = false;
+        const handleHandshakeMessage = async (message) => {
+            switch (message.type) {
+                case HANDSHAKE_TYPE_ENCRYPTED_EXTENSIONS: {
+                    const encryptedExtensions = parseEncryptedExtensions(message.body);
+                    if (encryptedExtensions.alpn) this.negotiatedAlpn = encryptedExtensions.alpn;
+                    this.recordHandshake(message.raw);
+                    break;
+                }
+                case HANDSHAKE_TYPE_CERTIFICATE: {
+                    const certificate = extractLeafCertificate(message.body);
+                    if (!certificate) throw new Error("Missing TLS 1.3 certificate");
+                    await this.acceptCertificate(certificate);
+                    this.recordHandshake(message.raw);
+                    break;
+                }
+                case HANDSHAKE_TYPE_CERTIFICATE_REQUEST:
+                    this.recordHandshake(message.raw);
+                    clientCertRequested = true;
+                    break;
+                case HANDSHAKE_TYPE_CERTIFICATE_VERIFY:
+                    this.recordHandshake(message.raw);
+                    break;
+                case HANDSHAKE_TYPE_FINISHED: {
+                    const expectedVerifyData = await hmac(hashName, serverFinishedKey, await digestBytes(hashName, this.transcript()));
+                    if (!constantTimeEqual(expectedVerifyData, message.body)) throw new Error("TLS 1.3 server Finished verify failed");
+                    this.recordHandshake(message.raw);
+                    serverFinishedReceived = true;
+                    break;
+                }
+                default:
+                    this.recordHandshake(message.raw);
+            }
+        };
+        await this.readRecordsUntil(reader, async (record) => {
+            if (record.type === CONTENT_TYPE_CHANGE_CIPHER_SPEC || record.type === CONTENT_TYPE_HANDSHAKE) return;
+            if (record.type === CONTENT_TYPE_ALERT) {
+                if (shouldIgnoreTlsAlert(record.fragment)) return;
+                throw new Error(`TLS Alert: ${record.fragment[1]}`);
+            }
+            if (record.type !== CONTENT_TYPE_APPLICATION_DATA) return;
+            const decrypted = await this.decryptTls13Handshake(record.fragment);
+            const innerType = decrypted[decrypted.length - 1];
+            const plaintext = decrypted.slice(0, -1);
+            if (innerType === CONTENT_TYPE_HANDSHAKE) {
+                this.handshakeParser.feed(plaintext);
+                let message;
+                while ((message = this.handshakeParser.next())) {
+                    await handleHandshakeMessage(message);
+                    if (serverFinishedReceived) return 1;
+                }
+            }
+        }, "Connection closed during TLS 1.3 handshake");
+        const applicationTranscriptHash = await digestBytes(hashName, this.transcript());
+        const masterDerivedSecret = await hkdfExpandLabel(hashName, this.handshakeSecret, "derived", await digestBytes(hashName, EMPTY_BYTES), hashLen);
+        const masterSecret = await hkdfExtract(hashName, masterDerivedSecret, new Uint8Array(hashLen));
+        const clientAppTrafficSecret = await hkdfExpandLabel(hashName, masterSecret, "c ap traffic", applicationTranscriptHash, hashLen);
+        const serverAppTrafficSecret = await hkdfExpandLabel(hashName, masterSecret, "s ap traffic", applicationTranscriptHash, hashLen);
+        [this.clientAppKey, this.clientAppIv] = await deriveTrafficKeys(hashName, clientAppTrafficSecret, keyLen, ivLen);
+        [this.serverAppKey, this.serverAppIv] = await deriveTrafficKeys(hashName, serverAppTrafficSecret, keyLen, ivLen);
+        if (!this.cipherConfig.chacha) {
+            [this.clientAppCryptoKey, this.serverAppCryptoKey] = await Promise.all([
+                importAesGcmKey(this.clientAppKey, ["encrypt"]),
+                importAesGcmKey(this.serverAppKey, ["decrypt"]),
+            ]);
+        }
+        let clientFlightHandshake = EMPTY_BYTES;
+        if (clientCertRequested) {
+            clientFlightHandshake = buildHandshakeMessage(HANDSHAKE_TYPE_CERTIFICATE, tlsBytes(0, 0, 0, 0));
+            this.recordHandshake(clientFlightHandshake);
+        }
+        const clientFinishedKey = await hkdfExpandLabel(hashName, clientHandshakeTrafficSecret, "finished", EMPTY_BYTES, hashLen);
+        const clientFinishedVerifyData = await hmac(hashName, clientFinishedKey, await digestBytes(hashName, this.transcript()));
+        const clientFinishedMessage = buildHandshakeMessage(HANDSHAKE_TYPE_FINISHED, clientFinishedVerifyData);
+        this.recordHandshake(clientFinishedMessage);
+        const encryptedFlight = await this.encryptTls13Handshake(concatBytes(clientFlightHandshake, clientFinishedMessage, [CONTENT_TYPE_HANDSHAKE]));
+        await writer.write(buildTlsRecord(CONTENT_TYPE_APPLICATION_DATA, encryptedFlight));
+        this.clientSeqNum = 0n;
+        this.serverSeqNum = 0n;
+    }
+
+    async encryptTls12(plaintext, contentType) {
+        const sequenceNumber = this.clientSeqNum;
+        this.clientSeqNum += 1n;
+        const sequenceBytes = uint64be(sequenceNumber);
+        const additionalData = concatBytes(sequenceBytes, [contentType], uint16be(TLS_VERSION_12), uint16be(plaintext.length));
+        if (this.cipherConfig.chacha) {
+            const nonce = xorSequenceIntoIv(this.clientWriteIv, sequenceNumber);
+            return chacha20Poly1305Encrypt(this.clientWriteKey, nonce, plaintext, additionalData);
+        }
+        const explicitNonce = randomBytes(8);
+        if (!this.clientWriteCryptoKey) this.clientWriteCryptoKey = await importAesGcmKey(this.clientWriteKey, ["encrypt"]);
+        return concatBytes(
+            explicitNonce,
+            await aesGcmEncryptWithKey(this.clientWriteCryptoKey, concatBytes(this.clientWriteIv, explicitNonce), plaintext, additionalData),
+        );
+    }
+
+    async decryptTls12(ciphertext, contentType) {
+        const sequenceNumber = this.serverSeqNum;
+        this.serverSeqNum += 1n;
+        const sequenceBytes = uint64be(sequenceNumber);
+        if (this.cipherConfig.chacha) {
+            const nonce = xorSequenceIntoIv(this.serverWriteIv, sequenceNumber);
+            return chacha20Poly1305Decrypt(
+                this.serverWriteKey,
+                nonce,
+                ciphertext,
+                concatBytes(sequenceBytes, [contentType], uint16be(TLS_VERSION_12), uint16be(ciphertext.length - 16)),
+            );
+        }
+        const explicitNonce = ciphertext.subarray(0, 8);
+        const encryptedData = ciphertext.subarray(8);
+        if (!this.serverWriteCryptoKey) this.serverWriteCryptoKey = await importAesGcmKey(this.serverWriteKey, ["decrypt"]);
+        return aesGcmDecryptWithKey(
+            this.serverWriteCryptoKey,
+            concatBytes(this.serverWriteIv, explicitNonce),
+            encryptedData,
+            concatBytes(sequenceBytes, [contentType], uint16be(TLS_VERSION_12), uint16be(encryptedData.length - 16)),
+        );
+    }
+
+    async encryptTls13Handshake(plaintext) {
+        const sequenceNumber = this.clientSeqNum;
+        this.clientSeqNum += 1n;
+        const nonce = xorSequenceIntoIv(this.clientHandshakeIv, sequenceNumber);
+        const additionalData = tlsBytes(CONTENT_TYPE_APPLICATION_DATA, 3, 3, uint16be(plaintext.length + 16));
+        if (this.cipherConfig.chacha) return chacha20Poly1305Encrypt(this.clientHandshakeKey, nonce, plaintext, additionalData);
+        if (!this.clientHandshakeCryptoKey) this.clientHandshakeCryptoKey = await importAesGcmKey(this.clientHandshakeKey, ["encrypt"]);
+        return aesGcmEncryptWithKey(this.clientHandshakeCryptoKey, nonce, plaintext, additionalData);
+    }
+
+    async decryptTls13Handshake(ciphertext) {
+        const sequenceNumber = this.serverSeqNum;
+        this.serverSeqNum += 1n;
+        const nonce = xorSequenceIntoIv(this.serverHandshakeIv, sequenceNumber);
+        const additionalData = tlsBytes(CONTENT_TYPE_APPLICATION_DATA, 3, 3, uint16be(ciphertext.length));
+        let decrypted;
+        if (this.cipherConfig.chacha) {
+            decrypted = await chacha20Poly1305Decrypt(this.serverHandshakeKey, nonce, ciphertext, additionalData);
+        } else {
+            if (!this.serverHandshakeCryptoKey) {
+                this.serverHandshakeCryptoKey = await importAesGcmKey(this.serverHandshakeKey, ["decrypt"]);
+            }
+            decrypted = await aesGcmDecryptWithKey(this.serverHandshakeCryptoKey, nonce, ciphertext, additionalData);
+        }
+        let innerTypeIndex = decrypted.length - 1;
+        while (innerTypeIndex >= 0 && !decrypted[innerTypeIndex]) innerTypeIndex -= 1;
+        return innerTypeIndex < 0 ? EMPTY_BYTES : decrypted.slice(0, innerTypeIndex + 1);
+    }
+
+    async encryptTls13(data) {
+        const plaintext = concatBytes(data, [CONTENT_TYPE_APPLICATION_DATA]);
+        const sequenceNumber = this.clientSeqNum;
+        this.clientSeqNum += 1n;
+        const nonce = xorSequenceIntoIv(this.clientAppIv, sequenceNumber);
+        const additionalData = tlsBytes(CONTENT_TYPE_APPLICATION_DATA, 3, 3, uint16be(plaintext.length + 16));
+        if (this.cipherConfig.chacha) return chacha20Poly1305Encrypt(this.clientAppKey, nonce, plaintext, additionalData);
+        if (!this.clientAppCryptoKey) this.clientAppCryptoKey = await importAesGcmKey(this.clientAppKey, ["encrypt"]);
+        return aesGcmEncryptWithKey(this.clientAppCryptoKey, nonce, plaintext, additionalData);
+    }
+
+    async decryptTls13(ciphertext) {
+        const sequenceNumber = this.serverSeqNum;
+        this.serverSeqNum += 1n;
+        const nonce = xorSequenceIntoIv(this.serverAppIv, sequenceNumber);
+        const additionalData = tlsBytes(CONTENT_TYPE_APPLICATION_DATA, 3, 3, uint16be(ciphertext.length));
+        let plaintext;
+        if (this.cipherConfig.chacha) {
+            plaintext = await chacha20Poly1305Decrypt(this.serverAppKey, nonce, ciphertext, additionalData);
+        } else {
+            if (!this.serverAppCryptoKey) this.serverAppCryptoKey = await importAesGcmKey(this.serverAppKey, ["decrypt"]);
+            plaintext = await aesGcmDecryptWithKey(this.serverAppCryptoKey, nonce, ciphertext, additionalData);
+        }
+        let innerTypeIndex = plaintext.length - 1;
+        while (innerTypeIndex >= 0 && !plaintext[innerTypeIndex]) innerTypeIndex -= 1;
+        if (innerTypeIndex < 0) return { data: EMPTY_BYTES, type: 0 };
+        return { data: plaintext.slice(0, innerTypeIndex), type: plaintext[innerTypeIndex] };
+    }
+
+    async write(data) {
+        if (!this.handshakeComplete) throw new Error("Handshake not complete");
+        const plaintext = toUint8Array(data);
+        if (!plaintext.byteLength) return;
+        const writer = this.socket.writable.getWriter();
+        try {
+            const records = [];
+            for (let offset = 0; offset < plaintext.byteLength; offset += TLS_MAX_PLAINTEXT_FRAGMENT) {
+                const chunk = plaintext.subarray(offset, Math.min(offset + TLS_MAX_PLAINTEXT_FRAGMENT, plaintext.byteLength));
+                const encrypted = this.isTls13
+                    ? await this.encryptTls13(chunk)
+                    : await this.encryptTls12(chunk, CONTENT_TYPE_APPLICATION_DATA);
+                records.push(buildTlsRecord(CONTENT_TYPE_APPLICATION_DATA, encrypted));
+            }
+            await writer.write(records.length === 1 ? records[0] : concatBytes(...records));
+        } finally {
+            writer.releaseLock();
+        }
+    }
+
+    async read() {
+        while (true) {
+            let record;
+            while ((record = this.recordParser.next())) {
+                if (record.type === CONTENT_TYPE_ALERT) {
+                    if (record.fragment[1] === ALERT_CLOSE_NOTIFY) return null;
+                    throw new Error(`TLS Alert: ${record.fragment[1]}`);
+                }
+                if (record.type !== CONTENT_TYPE_APPLICATION_DATA) continue;
+                if (!this.isTls13) return this.decryptTls12(record.fragment, CONTENT_TYPE_APPLICATION_DATA);
+                const { data, type } = await this.decryptTls13(record.fragment);
+                if (type === CONTENT_TYPE_APPLICATION_DATA) return data;
+                if (type === CONTENT_TYPE_ALERT) {
+                    if (data[1] === ALERT_CLOSE_NOTIFY) return null;
+                    throw new Error(`TLS Alert: ${data[1]}`);
+                }
+                if (type !== CONTENT_TYPE_HANDSHAKE) continue;
+                this.handshakeParser.feed(data);
+                let message;
+                while ((message = this.handshakeParser.next())) {
+                    if (message.type !== HANDSHAKE_TYPE_NEW_SESSION_TICKET && message.type === HANDSHAKE_TYPE_KEY_UPDATE) {
+                        throw new Error("TLS 1.3 KeyUpdate is not supported by TLSClientMini");
+                    }
+                }
+            }
+            const reader = this.socket.readable.getReader();
+            try {
+                const { value, done } = await this.readChunk(reader);
+                if (done) return null;
+                this.recordParser.feed(value);
+            } finally {
+                reader.releaseLock();
+            }
+        }
+    }
+
+    close() {
+        this.socket.close();
+    }
+}
+
+/* ============================================================================
+ * 14. 路由总入口
  * ========================================================================== */
 
 export default {
@@ -4699,6 +7490,17 @@ export default {
                     if (method !== "GET") return json({ ok: false, error: "请用 GET" }, 405);
                     return await handleKeys(env);
                 }
+                if (pathname === "/api/check") {
+                    if (method !== "POST") return json({ ok: false, error: "请用 POST" }, 405);
+                    return await handleChainCheck(env, request);
+                }
+                if (pathname === "/api/chain") {
+                    if (method === "GET") return await handleChainList(env);
+                    if (method === "POST") return await handleChainAdd(env, request);
+                    if (method === "PATCH") return await handleChainReorder(env, request);
+                    if (method === "DELETE") return await handleChainDelete(env, url);
+                    return json({ ok: false, error: "请用 GET / POST / PATCH / DELETE" }, 405);
+                }
                 return json({ ok: false, error: "未知接口" }, 404);
             }
 
@@ -4712,6 +7514,8 @@ export default {
         }
     },
 };
+
+import { connect } from "cloudflare:sockets";
 
 // 供本机自检脚本复用（不参与线上路由）
 export {
@@ -4731,4 +7535,19 @@ export {
     clearKvCache,
     // 登录失败计数（isolate 内存）：清空整份存储，供自检 / 测试复用
     clearLoginFailures,
+    // 链式落地节点：纯函数供自检 / 测试复用（路由入口仍走上面的默认导出）
+    parseChainProxyFields,
+    parseChainAddPayload,
+    normalizeChainNode,
+    chainNameShapeConflict,
+    chainNameConflictReason,
+    nextChainNodeName,
+    findDuplicateChainNode,
+    chainProxyKey,
+    renderChainProxy,
+    renderLandingProxies,
+    normalizeProxyBlock,
+    // 链式落地节点验证凭据（verifyToken）签发 / 校验：供自检 / 测试复用
+    issueChainVerifyToken,
+    verifyChainVerifyToken,
 };

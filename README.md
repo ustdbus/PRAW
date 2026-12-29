@@ -98,6 +98,37 @@
 客户端 → 🏠 落地选择（选 🇯🇵 日本-住宅-1）→ 🚀 节点选择（WARP 载体）→ 目标站点
 ```
 
+### 5. 可选：链式落地代理（链式管理）
+
+除了内置的 VPN Gate 落地节点，管理面板还支持自己添加**链式落地代理**（SOCKS5 / HTTP / HTTPS 代理）：
+在「链式管理」面板点「添加代理」，可以**自定义代理**（填名称、协议、服务器、端口、可选用户名密码）
+或从 **CM 代理池**（项目自有代理列表仓库）里挑选已通过验证的代理一键添加。链式落地节点会渲染成标准 mihomo
+`socks5` / `http` 节点（HTTPS 代理写成 `http` + `tls: true` + `skip-cert-verify: true`，**跳过证书校验**，
+并强制 `alpn: ["http/1.1"]` 只协商 HTTP/1.1，避免客户端回落到 h2 导致连不上），
+统一带 `dialer-proxy: "🚀 节点选择"`（先经 WARP 再走落地代理），并按添加顺序排进「🏠 落地选择」分组。
+
+- 添加前必须通过代理可用性验证：经代理 CONNECT `www.iplocate.io:443` 并查询出口 IP，验证不通过不允许写入；
+  `/api/check` 验证成功时会签发一个短期**验证凭据**（`verifyToken`，HMAC-SHA256，绑定 `协议 / 地址 / 端口 / 用户名 / 密码`，
+  签名原文用 JSON 数组编码避免分隔符歧义，15 分钟内有效），添加时带上它可免于重复验证；**没有、无效或已过期的凭据一律由后端重新验证**，
+  `source` 字段只影响节点命名（自定义用 `name`，CM 代理池用 `baseName` 自动编号），不再决定是否跳过验证；
+- 节点名全局唯一：不得与已有链式节点重名，也不得撞上 WARP 节点名（`AmneziaWG-N` / `MASQUE_H2-N` / `MASQUE_H3-N`）、
+  VPN Gate 落地节点名（`*-住宅-N` / `*-机房-N`）或 mihomo 保留名（`🚀 节点选择` 等）；
+- 同一 `协议 + 地址 + 端口 + 用户名` 的代理只允许保存一次；IPv6 地址统一按规范化形态保存
+  （小写、去前导零、最长零段压缩为 `::`，如 `2001:0DB8:0:0:0:0:0:1` 与 `2001:db8::1` 视为同一个地址），
+  因此换一种等价写法无法绕过查重；内嵌 IPv4 的 IPv6 字面量（如 `::ffff:1.2.3.4`）会被统一存成十六进制形态
+  （`::ffff:102:304`），地址语义与连接目标不变；
+- CM 代理池条目的节点名由后端自动编号：`<国旗> <中文国名>-<协议大写>-<序号>`（如 `🇺🇸 美国-HTTP-1`），
+  同前缀从 1 开始递增、空洞不复用（已有 -1、-3 时新增 -4）；
+- 用户名与密码要么都填、要么都留空（只填一个会被前后端同时拒绝）；
+- **可用性测试**：单个节点的测试失败会自动重试，**最多尝试 3 次**（任一次成功即判可用，三次都失败才判定不可用），
+  避免网络波动或单次丢包误判；重试间隔会显示在状态里（`测试中（2/3）…`）；
+- **首次打开自动测试 + 5 分钟缓存**：第一次进入管理面板时，对还没有有效缓存的节点自动执行一次测试，
+  结果（可用 / 不可用）记在浏览器 `localStorage`（`warp.chain.test.cache.v1`）**5 分钟**内有效；
+  刷新或再次进入时，缓存仍在有效期内的节点直接展示缓存结果并跳过测试，过期或没有缓存的节点重新测试；
+  手动「测试」与「全部测试」的结果同样会刷新缓存，删除节点会同时清掉它的缓存；
+- **拖拽排序**：在面板里拖动节点卡片即可调整顺序（卡片左侧手柄是拖动提示，按下「测试 / 删除」按钮不会触发拖拽），
+  松手后顺序立即保存到 `chain:nodes:v1` 的数组顺序，订阅 YAML 的 `proxies:` 与「🏠 落地选择」分组随之按新顺序输出。
+
 ### ❓ 常见问题
 
 - **提示「注册服务暂时不可用，请稍后重试」**：上游注册服务偶发不可用或被限流（`error code: 1015`），
@@ -167,6 +198,8 @@ WARP 系合计 **102 个节点**。缺省端口：AmneziaWG `2408`、MASQUE `443
 去重合并；上游拉取失败时只有库存，最多 24 个），
 所以一份完整 YAML 订阅的 `proxies` 通常是 **102 个 WARP 节点 + 最多 48 个落地节点 = 最多 150 个节点**；
 一个落地节点都没有时（首次部署且上游不可达）就是 102 个节点（与是否带落地节点无关，WARP 节点数不变）。
+链式落地节点（「链式管理」面板添加）与 VPN Gate 落地节点都属于追加到 `proxies:` 的落地节点，不计入
+`/stats` 的 WARP 节点统计（`/stats` 只统计基础 IPv4 的 WARP 节点）。
 
 端点也可以在线更新：**每次生成订阅**（YAML 与小火箭两条分支都会）实时 `fetch` 一次上游 `ips.json`
 （`${ADMIN_RAW_BASE}/ips.json`，默认 `https://raw.githubusercontent.com/CMToolbox/Warp.yaml/refs/heads/main/admin/ips.json`，
@@ -233,16 +266,17 @@ AmneziaWG 额外含一个不带端口的 `engage.cloudflareclient.com` 条目（
 | --- | --- | --- |
 | `🚀 节点选择` | `select` | `⚡ 自动选择` + 全部 102 个 WARP 节点 + `DIRECT`（共 104 项） |
 | `⚡ 自动选择` | `url-test` | 全部 102 个 WARP 节点（`interval: 150`、`tolerance: 50`、`url: https://www.gstatic.com/generate_204`） |
-| `🏠 落地选择` | `select` | `🚀 节点选择` + 全部 VPN Gate 落地节点（最多 48 个：KV 库存 + 上游最新版去重合并；上游拉取失败时只有库存），**默认第一项是 `🚀 节点选择`**（不套落地）；其余成员**先排序再添加**：国家代码升序 → `住宅` 优先于 `机房` → 序号数值升序（`🇯🇵 日本-住宅-2` 在 `🇯🇵 日本-住宅-10` 前），`proxies:` 里落地节点的定义顺序不受影响 |
+| `🏠 落地选择` | `select` | `🚀 节点选择` + 全部链式落地节点（「链式管理」面板添加的 SOCKS5 / HTTP / HTTPS 代理，按添加顺序）+ 全部 VPN Gate 落地节点（最多 48 个：KV 库存 + 上游最新版去重合并；上游拉取失败时只有库存），**默认第一项是 `🚀 节点选择`**（不套落地）；链式节点按添加顺序排在 VPN Gate 之前，VPN Gate 成员**先排序再添加**：国家代码升序 → `住宅` 优先于 `机房` → 序号数值升序（`🇯🇵 日本-住宅-2` 在 `🇯🇵 日本-住宅-10` 前），`proxies:` 里落地节点的定义顺序不受影响 |
 
 `rules:` 里 `RULE-SET,proxy-domain,...` 与兜底 `MATCH,...` 指向 `🏠 落地选择`，其余规则不变
 （内网 / 私有域名 / 国内域名 / 国内 IP / `GEOIP,CN` 一律 `DIRECT`，广告 `REJECT`）。
 所以落地分组保持默认首项 `🚀 节点选择` 时，代理流量走「🏠 落地选择 → 🚀 节点选择 → ⚡ 自动选择」，
 与只保留 WARP 时的行为等价；把「🏠 落地选择」切到某个 `🇯🇵 日本-住宅-1` 这类节点才是链式出口。
 
-订阅正文由 `_worker.js` 内嵌的 `MIHOMO_TEMPLATE` 渲染，占位符只有四个：`__PROXIES__`（WARP 节点列表）、
-`__NODE_NAMES__`（分组里的 WARP 节点名）、`__VPNGATE_PROXIES__`（落地节点列表，无节点时整行删除）、
-`__LANDING_PROXIES__`（落地分组的成员，渲染为 `["🚀 节点选择"]` 或 `["🚀 节点选择", "🇦🇺 澳大利亚-住宅-1", "🇯🇵 日本-住宅-1", ...]`，首项固定、其余先排序再添加），
+订阅正文由 `_worker.js` 内嵌的 `MIHOMO_TEMPLATE` 渲染，占位符只有五个：`__PROXIES__`（WARP 节点列表）、
+`__NODE_NAMES__`（分组里的 WARP 节点名）、`__CHAIN_PROXIES__`（链式落地节点列表，无节点时整行删除）、
+`__VPNGATE_PROXIES__`（落地节点列表，无节点时整行删除）、
+`__LANDING_PROXIES__`（落地分组的成员，渲染为 `["🚀 节点选择"]` 或 `["🚀 节点选择", 链式节点..., "🇦🇺 澳大利亚-住宅-1", "🇯🇵 日本-住宅-1", ...]`，首项固定，链式节点按添加顺序、VPN Gate 节点先排序再添加），
 **按行替换、注释行不动**；渲染完还会自检一遍，若仍有 `__XXX__` 残留会直接报错。
 MASQUE 节点的 `sni` 从内置的域名池随机取（`随机SNI域名()`），所以每次拉订阅拿到的 `sni` 会不一样，属正常现象。
 MASQUE 节点的 `ip-stack.mode` 统一输出 `auto`，不再硬编码 `gvisor`，因此没有 `with_gvisor` 构建标签的 mihomo 内核也能加载整份配置。
@@ -328,6 +362,70 @@ YAML 订阅在生成时同步取一份 VPN Gate 的公共中继列表，渲染�
   `ipv6: false`）；公共中继由志愿者提供，随时可能下线、限速或拒绝握手，列表本身也会几小时换一批，
   所以不要把它当稳定专线；分类靠 `HostName` 先验（`public-vpn` 前缀判机房），不排除任何节点、只影响排序。
 
+### 链式落地代理（链式管理）
+
+「链式管理」面板（`admin/index.html` + `app.js`，需后端 `Version` 最后一段 ≥ `20261227160310` 才展示，
+低版本后端保持隐藏且不发任何链式请求）用于管理自定义落地代理：
+
+- **数据**：KV 键 `chain:nodes:v1`，JSON 数组（**数组顺序即节点顺序**，默认添加顺序，可由 `PATCH /api/chain` 重排），元素为
+  `{id, name, protocol("socks5"|"http"|"https"), host, port, username, password, source("custom"|"cm"), createdAt}`；
+  读取直连 KV（不进 300s 内存缓存）、写入立即生效；只读路径（`GET /api/chain`、`/sub`）对 KV 缺失 / JSON 损坏 /
+  读失败按空列表容错；写路径（`POST /api/chain`、`PATCH /api/chain`、`DELETE /api/chain`）遇到 KV 读失败或已有数据损坏会返回 500、
+  拒绝写入，避免把存量节点覆盖或清空。
+- **验证**：`POST /api/check` 与添加前校验共用同一实现——经代理 CONNECT `www.iplocate.io:443`，
+  用内置 TLS 客户端（TLS 1.3 / 1.2，支持 AES-GCM 与 ChaCha20-Poly1305）握手后 `GET /api/lookup`
+  取出口 IP / 国家 / 城市，超时 12 秒；HTTPS 代理连接显式 `insecure: true` **跳过证书校验**
+  （`acceptCertificate` 本来也不校验证书链）。返回 `{success, ip, country, countryCode, city, responseTime, error}`，
+  失败同样 HTTP 200（`success: false` + 可读 `error`），只有请求体非法才返回 400 `{ok:false, error}`；
+  验证成功时额外返回 `verifyToken`（见下）。
+- **添加**：`POST /api/chain` 先做命名 / 去重检查，再做添加前验证：请求体可携带 `verifyToken`
+  （由 `/api/check` 签发，HMAC-SHA256，绑定 `协议 / 地址 / 端口 / 用户名 / 密码`，JSON 数组编码签名原文，15 分钟内有效），
+  凭据校验通过则免于重复验证；**没有、无效或已过期的 `verifyToken` 一律由后端重新执行一次代理验证**
+  （失败返回 `400 {ok:false, code:"CHECK_FAILED", ...}`）。`source` 字段只影响命名
+  （`custom` 用 `name`，`cm` 用 `baseName` 自动编号），**不再决定是否跳过验证**；
+  随后在 isolate 级互斥队列里重读 KV、定名并写入。
+  自定义名称与现有节点重名、撞 WARP 节点名形态、撞 VPN Gate 节点名形态或 mihomo 保留名一律
+  `409 {ok:false, code:"NAME_CONFLICT"}`；同 `protocol + host + port + username` 返回
+  `409 {ok:false, code:"DUPLICATE_PROXY"}`（IPv6 按规范化形态比较，等价写法无法绕过；
+  内嵌 IPv4 的 IPv6 字面量如 `::ffff:1.2.3.4` 统一存成十六进制形态 `::ffff:102:304`，地址语义与连接目标不变）。
+- **并发**：写路径是「直读整表 → 修改 → 整表写回」，只在单 isolate 内用 Promise 队列串行；
+  **不同 isolate 的并发写存在极低概率互相覆盖**（后写覆盖先写），单管理员低频操作下可接受；
+  若需要强一致，需改用 Durable Object 或按节点分键存储。
+- **CM 代理池**：前端自动并发拉取 `EDT-Pages/Proxy-List` 的 socks5 / http / https 三种列表
+  （每个列表都是原始 GitHub raw + 3 个镜像并发抢占，`Promise.any` 取先成功者并中止其余），
+  合并去重后统一按地区聚合（不让用户选协议；某一种列表失败时用其余列表继续，并在汇总里提示）。
+  真实列表有数百到上千条，地区键取 `country_cn`，缺失回退 `country` / 未知地区；顶部显示
+  「共 N 个代理 · M 个地区」，地区下拉框首项固定是「请选择地区」占位项（默认不预选、不自动验证），
+  其余选项按大洲（亚洲 / 欧洲 / 北美洲 / …）用 `optgroup` 分组；选择地区后只对该地区条目并发调用
+  `/api/check` 验证（并发 6），明细里展示每个代理的协议（SOCKS5 / HTTP / HTTPS）与脱敏地址，
+  切换地区会自动丢弃旧结果并验证新地区；勾选「仅显示可用」时未通过的条目用 hidden 隐藏，
+  验证过程中测出的可用项会立即出现，无需反复勾选。验证通过的条目会保存该次 `/api/check` 签发的
+  `verifyToken`，添加时带上它可免于重复验证（凭据无效或过期时后端会重新验证一次）。添加时
+  `baseName = "<国旗> <中文国名>-<协议大写>"`（如 `🇺🇸 美国-HTTP`），
+  后端自动编号 `<baseName>-<序号>`：扫描所有链式节点里该前缀的最大序号 +1，无则从 -1 开始，空洞不复用。
+- **测试容错与缓存（面板）**：单节点测试失败自动重试，最多 3 次（任一次成功即判可用；三次都失败才 `fail`，
+  错误取最后一次失败原因；HTTP 异常与网络拒绝同样算一次失败；请求体非法 400 会话失效 401 这类确定性失败不重试），
+  重试间隔 400ms，状态文案带进度（`测试中（2/3）…`）。首次打开面板会对没有有效缓存的节点自动测试一次（并发 ≤ 4，
+  只在本次页面生命周期首次加载执行，不弹 toast、仅写运行日志）；测试结果缓存在浏览器
+  `localStorage` 的 `warp.chain.test.cache.v1`（`{id: {ts, status}}`，**5 分钟**有效，不缓存 `testing` 状态），
+  刷新 / 再次进入时有效缓存直接回填展示并跳过测试，全部节点都有有效缓存时不发任何 `/api/check`；
+  手动「测试」与「全部测试」（忽略缓存强制重测）都会刷新缓存，删除节点时同步清理其缓存项。
+  `localStorage` 不可用或数据损坏时自动降级为无缓存，不影响面板。
+- **排序（拖拽）**：`PATCH /api/chain` 请求体 `{order: ["id1","id2",...]}`，在 isolate 写互斥队列内重读 KV，
+  校验 `order` 必须恰好是当前全部节点 id 的**完整无重复集合**，按 `order` 重排后写回 `chain:nodes:v1`，
+  成功返回 `{ok:true, nodes:[...]}`；`order` 缺失 / 非数组 / 含非字符串 → 400 `INVALID_ORDER`，
+  数量不符 / 重复 / 未知 id → 409 `ORDER_MISMATCH`（不写 KV），KV 读失败或数据损坏 → 500（不覆盖存量）。
+  面板上前端拖拽成功后立即按新顺序重渲染并提交完整 id 顺序，失败则回滚为旧顺序并 toast / 日志提示；
+  测试进行中与保存进行中禁止拖拽。
+- **渲染**：链式节点块（`socks5` → `type: socks5`；`http` → `type: http`；`https` → `type: http` +
+  `tls: true` + `skip-cert-verify: true` + `alpn: ["http/1.1"]`，强制只协商 HTTP/1.1，防止客户端回落到 h2）
+  带 `dialer-proxy: "🚀 节点选择"`，可选 `username` / `password`
+  （仅两者都非空时输出），不输出 `udp`；按当前节点顺序（KV 数组顺序，默认添加顺序，可在面板拖拽调整）排在
+  VPN Gate 节点之前进入「🏠 落地选择」。
+  未添加任何链式节点时 YAML 输出与未启用该功能时等价（占位行整行删除、不留空行）。
+- **不改动的部分**：小火箭（Shadowrocket）订阅分支不含链式节点；`/stats` 不统计链式落地节点；
+  链式节点不进入「🚀 节点选择」「⚡ 自动选择」分组。
+
 ### 接口一览
 
 | 方法 | 路径 | 鉴权 | 作用 |
@@ -340,6 +438,11 @@ YAML 订阅在生成时同步取一份 VPN Gate 的公共中继列表，渲染�
 | POST | `/api/subtoken/reset` | 是 | 重新生成订阅 token |
 | POST | `/api/reg` | 是 | 注册凭证（`stage`: `wg` / `masque` / `all`） |
 | GET | `/api/keys` | 是 | 导出完整凭证（**唯一含私钥的接口**） |
+| POST | `/api/check` | 是 | 验证链式代理可用性：请求 `{protocol, host, port, username?, password?}`，返回 `{success, ip, country, countryCode, city, responseTime, error}`（失败也 200，请求体非法 400）；验证成功时额外返回 `verifyToken`（HMAC-SHA256，绑定 协议 / 地址 / 端口 / 用户名 / 密码，15 分钟内有效，签发失败为空串） |
+| GET | `/api/chain` | 是 | 列出全部链式落地节点：`{ok:true, nodes:[...]}` |
+| POST | `/api/chain` | 是 | 添加链式落地节点：自定义 `{source:"custom", name, protocol, host, port, username?, password?, verifyToken?}`；CM 代理池 `{source:"cm", baseName, protocol, host, port, username?, password?, verifyToken?}`（自动编号）。携带有效 `verifyToken` 时免重复验证，**没有 / 无效 / 过期的 `verifyToken` 一律由后端重新执行代理验证**（`source` 只影响命名）；成功 `{ok:true, node}`，冲突 409（`NAME_CONFLICT` / `DUPLICATE_PROXY`），验证失败 400（`CHECK_FAILED`） |
+| PATCH | `/api/chain` | 是 | 重排链式落地节点顺序：请求 `{order:["id1","id2",...]}`（必须是当前全部节点 id 的完整无重复集合），按该顺序写回 `chain:nodes:v1`；成功 `{ok:true, nodes:[...]}`，非法入参 400 `INVALID_ORDER`，集合不完整 / 重复 / 未知 id 409 `ORDER_MISMATCH`，KV 读失败或损坏 500（不覆盖存量） |
+| DELETE | `/api/chain?id=<id>` | 是 | 删除指定链式落地节点：成功 `{ok:true}`，不存在 404 |
 | GET | `/sub?token=...` | token | 订阅配置；token 缺失/错误一律 404，不返回任何提示。按请求 UA 分流：UA 小写包含 `shadowrocket` 返回小火箭订阅（`wg://` / `masque://` 链接的 Base64 列表，`text/plain`），其余 UA 返回 mihomo YAML；来源 IP 为 IPv6（优先 `CF-Connecting-IP`，缺失回退 `X-Forwarded-For` 首项 / `X-Real-IP` 判定）时追加各协议 `ipv6s` 补充节点，否则保持原 IPv4 输出不变 |
 | GET | `/stats` | 否 | 公开统计（免鉴权、不读 KV）：实时拉取 `ips.json`（透传访问者请求的 `User-Agent`，请求未带 UA 时不主动设置）后返回 JSON，示例 `{"ok":true,"AmneziaWG":60,"MASQUE_H2":14,"MASQUE_H3":28,"total":102}` —— `AmneziaWG` / `MASQUE_H2` / `MASQUE_H3` 为各协议节点数（字段名即协议原名），`total` 为合计（`application/json; charset=utf-8`、`Cache-Control: no-store`）；`/api/stats` 为同义别名，只接受 GET / HEAD（HEAD 同头无正文），其它方法 405 |
 | GET | `/admin` | 是 | 301 → `/admin/` |
@@ -380,6 +483,7 @@ Cloudflare 最终一致机制决定，通常很快）。
 | `auth:subToken` | `{token, ts}` | 订阅 token；每次直读 KV，不进内存缓存（`/api/status`、`/api/subtoken`、`/sub` 各 1 次 get），重置后旧 token 立即失效，不受 300s isolate 缓存影响 |
 | `auth:fail:<IP>`（已废弃） | — | 旧版本的登录失败计数键，现已不再读 / 写 / 删；计数改为 isolate 级纯内存（按 IP、10 分钟滑动窗口、容量上限 4096 条） |
 | `vpngate:pool:v2` | `{at, nodes}` | VPN Gate 落地节点库存（`nodes` ≤24 个，不设过期）：每次 YAML `/sub` 先读它；上游成功则先原样覆写为最新版，再与覆盖前库存合并下发（响应最多 48 个）；上游失败保留原值，只用库存兜底 |
+| `chain:nodes:v1` | JSON 数组 | 链式落地节点列表（`{id, name, protocol, host, port, username, password, source, createdAt}`）；每次读取直连 KV，不进 300s 内存缓存，写入后立即生效；包含代理凭据（含密码）：管理接口仅返回给已鉴权的管理员，但订阅 YAML（`/sub?token=...`）会把用户名 / 密码写入链式节点以便客户端连接，因此持有订阅 token 等同于可获取这些凭据 |
 
 ### 注册链路
 
@@ -421,7 +525,23 @@ Cloudflare 最终一致机制决定，通常很快）。
    在 Concord 修复前请用 mihomo 内核客户端（Clash Verge Rev / Clash Party / FlClash ≤ 0.9.5）。
    另外内核最低版本要求为 **v1.19.25**（`type: openvpn` 自该版本引入，低版本会拒绝整份配置），
    建议 **≥ v1.19.29**。
-10. **MASQUE 节点的 `ip-stack.mode` 统一输出 `auto`（不再硬编码 `gvisor`）**，不依赖 `with_gvisor` 构建标签，精简内核也能加载整份配置。
+10. **链式代理验证依赖 `www.iplocate.io` 与 Cloudflare TCP sockets**。`/api/check` 与自定义代理的添加前校验
+    都要经代理 CONNECT `www.iplocate.io:443` 后查询出口信息，并依赖 Worker 的 `cloudflare:sockets` 能力
+    （`connect()`）；CM 代理池条目在面板里验证通过后，添加时会带上 `/api/check` 签发的 `verifyToken` 免重复验证，
+    没有、无效或过期的 `verifyToken` 一律由后端重新校验；目标站点不可达、被限流、
+    代理不支持 CONNECT / 认证失败 / 超时（12 秒）都会判定为不可用。
+    `wrangler.toml` 的 `compatibility_date = 2024-11-06` 已支持该模块，本地 Node 环境无法直接运行。
+11. **链式代理的凭据保存在 KV**。`chain:nodes:v1` 里的代理地址、用户名与密码为明文（面板不展示密码明文，
+    但 `GET /api/chain` 仅限已鉴权管理员访问）；请保管好 `ADMIN` 密码。订阅 YAML（`/sub?token=...`）为让客户端
+    连上认证代理，会把链式节点的用户名与密码原样写入 `proxies:`，**持有订阅 token 等同于可获取这些代理凭据**，
+    请像保管密码一样保管订阅链接，泄露后立即在面板重置订阅 token。CM 代理池列表由项目自有代理列表仓库
+    （`EDT-Pages/Proxy-List`）维护，代理本身由自有代理池提供；节点可用性仍可能随网络状况变化，失效时请重新测试或更换。
+12. **链式落地节点不计入 `/stats`**，也不进入「🚀 节点选择」「⚡ 自动选择」分组，只追加到 `proxies:`
+    与「🏠 落地选择」；小火箭订阅不包含链式节点。链式节点的「全部测试」（含首次访问自动测试，单项最多尝试 3 次）
+    与 CM 代理池验证都由浏览器并发调用 `/api/check`（每个代理一次请求）；CM 池按地区验证（每次只验证当前选中的地区，并发 6），
+    避免一次性对上千条代理发起验证与渲染。测试结果缓存只在浏览器本机 `localStorage`（5 分钟有效），
+    不写入 KV、不影响订阅内容；节点顺序保存在 `chain:nodes:v1` 的数组顺序里（面板拖拽排序 → `PATCH /api/chain`）。
+13. **MASQUE 节点的 `ip-stack.mode` 统一输出 `auto`（不再硬编码 `gvisor`）**，不依赖 `with_gvisor` 构建标签，精简内核也能加载整份配置。
     `auto` 的实际落点随 mihomo 版本变化：**v1.19.30–v1.19.31** 的出站 `ip-stack.mode: auto` 在带 `with_gvisor`
     构建时仍走 gVisor、否则走 MIPS，**v1.19.32 起**固定走 MIPS。`ip-stack` 字段自 **v1.19.30** 引入，没有 `with_gvisor` 的第三方 / 精简内核
     需要 ≥ v1.19.30 才能解析该字段，建议 **≥ v1.19.33**（MIPS 栈修复更完整；MIPS 单条 TCP 大文件下载卡死问题
