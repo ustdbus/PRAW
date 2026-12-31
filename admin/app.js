@@ -53,6 +53,11 @@
             removed: [],        // 已删除待撤回的节点：[{node, index, status, restoring}]，仅存当前页面内存（刷新即消失）
             confirmDeleteId: "",   // 已进入「确定」二次确认态的节点 id
             confirmDeleteTimer: 0, // 二次确认自动复位定时器
+            removeFailedConfirm: false, // 「失效移除」是否处于「确定移除」二次确认态
+            removeFailedTimer: 0,       // 失效移除确认态自动复位定时器
+            removeFailedIds: [],        // 进入确认态时的不可用节点 id 列表，集合变化即退出确认态
+            removeFailedBusy: false,    // 失效移除（复测 + 批量删除）进行中
+            removeFailedPhase: "",      // 失效移除阶段："" | "testing"（复测）| "deleting"（删除）
             modalOpen: false,
             mode: "custom",
             checkPassed: false,
@@ -1087,11 +1092,12 @@
         {
             key: "outside",
             title: "墙外测试",
-            tipHl: "墙外站点",
+            tipHl: "墙外AI站点",
             urls: [
-                "https://help.x.com/cdn-cgi/trace",
+                "https://grok.com/cdn-cgi/trace",
                 "https://chatgpt.com/cdn-cgi/trace",
-                "https://twitter.com/cdn-cgi/trace"
+                "https://mistral.ai/cdn-cgi/trace",
+                "https://x.ai/cdn-cgi/trace"
             ]
         }
     ];
@@ -3277,7 +3283,7 @@
     ];
 
     /* 与后端一致：mihomo 保留名 / WARP 节点名形态 / VPN Gate 节点名形态 */
-    var CHAIN_RESERVED_NAMES = ["🚀 节点选择", "⚡ 自动选择", "🏠 落地选择", "DIRECT", "REJECT", "GLOBAL", "PASS"];
+    var CHAIN_RESERVED_NAMES = ["🚀 节点选择", "⚡ 自动选择", "🤖 AI智能体", "🏠 落地选择", "DIRECT", "REJECT", "GLOBAL", "PASS"];
     var CHAIN_WARP_LABELS = ["AmneziaWG", "MASQUE_H2", "MASQUE_H3"];
     var CHAIN_WARP_NAME_RE = /^(?:AmneziaWG|MASQUE_H2|MASQUE_H3)(?:-\d+)+$/;
     var CHAIN_VPNGATE_NAME_RE = /-(?:住宅|机房)-\d+$/;
@@ -3328,6 +3334,12 @@
             srLive: $("chain-sr-live"),
             btnAdd: $("btn-chain-add"),
             btnTestAll: $("btn-chain-test-all"),
+            btnRemoveFailed: $("btn-chain-remove-failed"),
+            btnRemoveFailedText: $("btn-chain-remove-failed-text"),
+            btnRemoveFailedUse: (function () {
+                var b = $("btn-chain-remove-failed");
+                return b && typeof b.querySelector === "function" ? b.querySelector("use") : null;
+            })(),
             modalBackdrop: $("chain-modal-backdrop"),
             modal: $("chain-modal"),
             modalClose: $("chain-modal-close"),
@@ -3719,9 +3731,11 @@
             var index = chainIndexOfNodeId(node.id);
             refs.root.setAttribute("aria-label", chainCardAria(node, index));
         }
+        chainUpdateRemoveFailedBtn();
     }
 
     function updateChainSummary(extra) {
+        chainUpdateRemoveFailedBtn();
         if (!chainEl.summary) return;
         var nodes = state.chain.nodes;
         var total = nodes.length;
@@ -4252,7 +4266,7 @@
     /** 是否允许对某节点起拖（测试中 / 全部测试 / 保存顺序中一律禁止）。 */
     function chainCanStartSort(node) {
         if (!state.chain.enabled) return false;
-        if (state.chain.testingAll || state.chain.reordering) return false;
+        if (state.chain.testingAll || state.chain.reordering || state.chain.removeFailedBusy) return false;
         if (node && node.id) {
             var st = state.chain.statuses[node.id];
             if (st && st.state === "testing") return false;
@@ -4600,6 +4614,10 @@
         if (!d) {
             if (chainPress && (ev.key === "Escape" || ev.keyCode === 27)) chainCancelPress();
             else if (state.chain.confirmDeleteId && (ev.key === "Escape" || ev.keyCode === 27)) chainClearDeleteConfirm();
+            else if (state.chain.removeFailedConfirm && (ev.key === "Escape" || ev.keyCode === 27)) {
+                chainCancelRemoveFailedConfirm();
+                chainUpdateRemoveFailedBtn();
+            }
             return;
         }
         if (d.mode === "keyboard") {
@@ -4950,13 +4968,16 @@
      * 并发打同一节点，导致后返回的结果覆盖先返回的状态与缓存。
      * @param {object} node 链式节点
      * @param {boolean} notify 是否弹 toast
+     * @param {{maxAttempts?: number, allowBusy?: boolean}} [opts] maxAttempts 缺省 3 次；allowBusy 供失效移除复测内部调用
      * @returns {Promise<boolean>} 是否可用
      */
-    function testChainNode(node, notify) {
+    function testChainNode(node, notify, opts) {
         if (!node || !node.id) return Promise.resolve(false);
+        var options = opts || {};
+        if (state.chain.removeFailedBusy && !options.allowBusy) return Promise.resolve(false);
         var running = state.chain.inflight[node.id];
         if (running) return running;
-        var task = runChainNodeTest(node, notify);
+        var task = runChainNodeTest(node, notify, options.maxAttempts);
         var cleanup = function () {
             if (state.chain.inflight[node.id] === task) delete state.chain.inflight[node.id];
         };
@@ -4966,23 +4987,26 @@
     }
 
     /**
-     * 对单个已保存节点做可用性测试：失败最多尝试 CHAIN_TEST_MAX_ATTEMPTS（3）次，
-     * 任一次成功即判可用，三次都失败才写入 fail（错误取最后一次失败原因）。
+     * 对单个已保存节点做可用性测试：失败最多尝试 maxAttempts（缺省 CHAIN_TEST_MAX_ATTEMPTS=3）次，
+     * 任一次成功即判可用，全部失败才写入 fail（错误取最后一次失败原因）。
      * 结果（ok / fail）写入 5 分钟 localStorage 缓存；notify=true 时弹 toast。
      * @param {object} node 链式节点
      * @param {boolean} notify 是否弹 toast
+     * @param {number} [maxAttempts] 最大尝试次数（失效移除复测传 1）
      * @returns {Promise<boolean>} 是否可用
      */
-    async function runChainNodeTest(node, notify) {
+    async function runChainNodeTest(node, notify, maxAttempts) {
         if (!node || !state.chain.enabled) return false;
+        var parsedAttempts = Number(maxAttempts);
+        var limit = isFinite(parsedAttempts) && parsedAttempts >= 1 ? Math.floor(parsedAttempts) : CHAIN_TEST_MAX_ATTEMPTS;
         var attempt = 1;
         var last = null;
         var ok = false;
         state.chain.statuses[node.id] = {
-            state: "testing", ms: 0, error: "", attempt: attempt, maxAttempts: CHAIN_TEST_MAX_ATTEMPTS
+            state: "testing", ms: 0, error: "", attempt: attempt, maxAttempts: limit
         };
         updateChainItem(node);
-        while (attempt <= CHAIN_TEST_MAX_ATTEMPTS) {
+        while (attempt <= limit) {
             var outcome = await chainCheckOnce(node);
             last = outcome;
             if (outcome.ok) {
@@ -4990,12 +5014,12 @@
                 break;
             }
             if (!outcome.retry) break;
-            if (attempt >= CHAIN_TEST_MAX_ATTEMPTS) break;
+            if (attempt >= limit) break;
             if (!findChainNodeById(node.id)) return false;
             attempt += 1;
             /* 测试中状态带上重试次数，让用户感知正在重试（不写入缓存） */
             state.chain.statuses[node.id] = {
-                state: "testing", ms: 0, error: "", attempt: attempt, maxAttempts: CHAIN_TEST_MAX_ATTEMPTS
+                state: "testing", ms: 0, error: "", attempt: attempt, maxAttempts: limit
             };
             updateChainItem(node);
             await chainRetryDelay(CHAIN_TEST_RETRY_DELAY);
@@ -5067,12 +5091,232 @@
             toast("正在测试中，请稍候", "info");
             return;
         }
+        if (state.chain.removeFailedBusy) {
+            toast("正在移除不可用节点，请稍候", "info");
+            return;
+        }
         var nodes = state.chain.nodes.slice();
         if (!nodes.length) {
             toast("还没有可测试的链式节点", "info");
             return;
         }
         await runChainTestBatch(nodes, { auto: false });
+    }
+
+    /* ---------- 失效移除：批量删除全部「不可用」节点（保留撤回灰卡） ---------- */
+
+    /** 当前状态为「不可用」（fail）的节点列表（按当前顺序）。 */
+    function chainFailedNodes() {
+        var out = [];
+        var nodes = Array.isArray(state.chain.nodes) ? state.chain.nodes : [];
+        for (var i = 0; i < nodes.length; i += 1) {
+            var node = nodes[i];
+            if (!node || !node.id) continue;
+            var st = state.chain.statuses[node.id];
+            if (st && st.state === "fail") out.push(node);
+        }
+        return out;
+    }
+
+    /** 取消「失效移除」二次确认态并清除自动复位定时器。 */
+    function chainCancelRemoveFailedConfirm() {
+        if (state.chain.removeFailedTimer) {
+            try { window.clearTimeout(state.chain.removeFailedTimer); } catch (e) { /* 忽略 */ }
+            state.chain.removeFailedTimer = 0;
+        }
+        state.chain.removeFailedConfirm = false;
+        state.chain.removeFailedIds = [];
+    }
+
+    /**
+     * 刷新「失效移除」按钮：仅存在「不可用」节点时可点并高亮，否则置灰禁用。
+     * 确认态期间不可用节点集合发生变化（测试结果刷新等）时自动退出确认态。
+     */
+    function chainUpdateRemoveFailedBtn() {
+        var btn = chainEl.btnRemoveFailed;
+        var failed = chainFailedNodes();
+        var ids = [];
+        for (var i = 0; i < failed.length; i += 1) ids.push(failed[i].id);
+        if (state.chain.removeFailedConfirm) {
+            var same = Array.isArray(state.chain.removeFailedIds) && state.chain.removeFailedIds.length === ids.length;
+            if (same) {
+                for (var j = 0; j < ids.length; j += 1) {
+                    if (state.chain.removeFailedIds.indexOf(ids[j]) < 0) { same = false; break; }
+                }
+            }
+            if (!same || state.chain.removeFailedBusy) chainCancelRemoveFailedConfirm();
+        }
+        if (!btn) return;
+        var busy = !!state.chain.removeFailedBusy;
+        var confirming = !!state.chain.removeFailedConfirm;
+        btn.disabled = busy || ids.length === 0;
+        btn.className = "btn " + (confirming ? "btn-danger-solid" : "btn-danger");
+        var busyLabel = state.chain.removeFailedPhase === "testing" ? "复测中…" : "移除中…";
+        var label = busy ? busyLabel : (confirming ? "确定移除" : "失效移除");
+        if (chainEl.btnRemoveFailedText) chainEl.btnRemoveFailedText.textContent = label;
+        if (chainEl.btnRemoveFailedUse) {
+            chainEl.btnRemoveFailedUse.setAttribute("href", confirming ? "#i-check" : "#i-trash");
+        }
+        btn.setAttribute("aria-label", confirming
+            ? "确认移除全部不可用节点（共 " + ids.length + " 个）"
+            : (ids.length > 0 ? "移除全部不可用节点（共 " + ids.length + " 个）" : "失效移除（当前没有不可用节点）"));
+        btn.setAttribute("title", busy
+            ? (state.chain.removeFailedPhase === "testing" ? "正在复测不可用节点，复测后仍不可用才会移除…" : "正在移除不可用节点…")
+            : (confirming
+                ? "再次点击将对不可用节点复测一次，仍不可用的节点才会被移除"
+                : (ids.length > 0 ? "移除全部不可用节点（删除前会复测一次，" + ids.length + " 个）" : "当前没有不可用的节点")));
+    }
+
+    /** 点击「失效移除」：第一次切为「确定移除」确认态（4s 自动还原），再次点击执行批量移除。 */
+    async function chainOnRemoveFailedClick() {
+        if (!state.chain.enabled || state.chain.removeFailedBusy) return;
+        var failed = chainFailedNodes();
+        if (!failed.length) {
+            chainCancelRemoveFailedConfirm();
+            chainUpdateRemoveFailedBtn();
+            return;
+        }
+        if (!state.chain.removeFailedConfirm) {
+            chainClearDeleteConfirm();
+            chainCancelRemoveFailedConfirm();
+            state.chain.removeFailedConfirm = true;
+            state.chain.removeFailedIds = [];
+            for (var i = 0; i < failed.length; i += 1) state.chain.removeFailedIds.push(failed[i].id);
+            chainUpdateRemoveFailedBtn();
+            try {
+                state.chain.removeFailedTimer = window.setTimeout(function () {
+                    if (!state.chain.removeFailedConfirm) return;
+                    chainCancelRemoveFailedConfirm();
+                    chainUpdateRemoveFailedBtn();
+                }, CHAIN_DELETE_CONFIRM_MS);
+            } catch (e) {
+                state.chain.removeFailedTimer = 0;
+            }
+            return;
+        }
+        chainCancelRemoveFailedConfirm();
+        await removeFailedChainNodes();
+    }
+
+    /**
+     * 失效移除：先把待移除的「不可用」节点各复测 1 次（只有 1 次机会，不复用常规 3 次重试），
+     * 复测后恢复可用的节点保留；仍不可用的节点逐个 DELETE /api/chain，成功后转为待撤回灰卡。
+     */
+    async function removeFailedChainNodes() {
+        if (!state.chain.enabled || state.chain.removeFailedBusy) return;
+        var targets = chainFailedNodes();
+        if (!targets.length) {
+            chainUpdateRemoveFailedBtn();
+            return;
+        }
+        chainClearDeleteConfirm();
+        state.chain.removeFailedBusy = true;
+        state.chain.removeFailedPhase = "testing";
+        if (chainEl.btnTestAll) chainEl.btnTestAll.disabled = true;
+        chainUpdateRemoveFailedBtn();
+
+        /* 1) 删除前复测：每个目标只测 1 次，恢复可用的保留 */
+        var testIndex = 0;
+        var testWorkers = [];
+        async function retestWorker() {
+            while (testIndex < targets.length) {
+                var current = targets[testIndex];
+                testIndex += 1;
+                if (chainIndexOfNodeId(current.id) < 0) continue;
+                try {
+                    await testChainNode(current, false, { maxAttempts: 1, allowBusy: true });
+                } catch (e) {
+                    log("复测不可用节点「" + current.name + "」异常：" + chainErrText(e), "err");
+                }
+            }
+        }
+        try {
+            var workerCount = Math.min(CHAIN_TEST_ALL_WORKERS, targets.length);
+            for (var w = 0; w < workerCount; w += 1) testWorkers.push(retestWorker());
+            await Promise.all(testWorkers);
+        } catch (e) {
+            log("复测不可用节点异常：" + chainErrText(e), "err");
+        }
+        /* 复测后仍为 fail 的才移除（测试异常导致状态非 fail 的节点保守保留） */
+        var stillFailed = targets.filter(function (n) {
+            if (!n || !n.id || chainIndexOfNodeId(n.id) < 0) return false;
+            var s = state.chain.statuses[n.id];
+            return !!(s && s.state === "fail");
+        });
+        var recovered = targets.length - stillFailed.length;
+        if (recovered > 0) {
+            log("失效移除复测：" + recovered + " 个节点恢复可用，已保留", "info");
+        }
+        if (!stillFailed.length) {
+            state.chain.removeFailedBusy = false;
+            state.chain.removeFailedPhase = "";
+            if (chainEl.btnTestAll) chainEl.btnTestAll.disabled = !!state.chain.testingAll;
+            chainUpdateRemoveFailedBtn();
+            renderChainList();
+            toast("复测后节点均已恢复可用，未移除", "ok");
+            return;
+        }
+
+        /* 2) 删除仍不可用的节点：删除前固定原始下标，撤回时按原位置插回 */
+        state.chain.removeFailedPhase = "deleting";
+        chainUpdateRemoveFailedBtn();
+        var plan = [];
+        for (var p = 0; p < stillFailed.length; p += 1) {
+            plan.push({ node: stillFailed[p], index: chainIndexOfNodeId(stillFailed[p].id) });
+        }
+        var okCount = 0;
+        var failCount = 0;
+        var lastErr = "";
+        for (var i = 0; i < plan.length; i += 1) {
+            var node = plan[i].node;
+            if (chainIndexOfNodeId(node.id) < 0) continue;
+            var r = null;
+            try {
+                r = await api("/api/chain?id=" + encodeURIComponent(node.id), { method: "DELETE" });
+            } catch (e) {
+                failCount += 1;
+                lastErr = chainErrText(e);
+                log("移除不可用节点「" + node.name + "」失败：" + lastErr, "err");
+                continue;
+            }
+            if (!r.ok || !r.body || r.body.ok !== true) {
+                failCount += 1;
+                lastErr = r.body && r.body.error ? r.body.error : errOf(r);
+                log("移除不可用节点「" + node.name + "」失败：" + lastErr, "err");
+                continue;
+            }
+            var st = state.chain.statuses[node.id] || null;
+            var snapshot = null;
+            if (st && (st.state === "ok" || st.state === "fail")) {
+                snapshot = {};
+                for (var k in st) {
+                    if (Object.prototype.hasOwnProperty.call(st, k)) snapshot[k] = st[k];
+                }
+            }
+            state.chain.nodes = state.chain.nodes.filter(function (n) { return !n || n.id !== node.id; });
+            state.chain.removed.push({ node: node, index: plan[i].index, status: snapshot, restoring: false });
+            delete state.chain.statuses[node.id];
+            chainCacheDrop(node.id);
+            okCount += 1;
+        }
+        state.chain.removeFailedBusy = false;
+        state.chain.removeFailedPhase = "";
+        if (chainEl.btnTestAll) chainEl.btnTestAll.disabled = !!state.chain.testingAll;
+        chainUpdateRemoveFailedBtn();
+        if (okCount > 0) {
+            log("已移除 " + okCount + " 个复测仍不可用的链式节点（可在卡片上撤回）", "ok");
+            var recoveredNote = recovered > 0 ? "（复测后 " + recovered + " 个已恢复可用并保留）" : "";
+            toast(failCount > 0
+                ? "已移除 " + okCount + " 个不可用节点" + recoveredNote + "，另有 " + failCount + " 个移除失败：" + lastErr
+                : "已移除 " + okCount + " 个不可用节点" + recoveredNote + " · 点卡片撤回按钮可恢复", failCount > 0 ? "info" : "ok");
+            renderChainList();
+            renderCmList();
+            return;
+        }
+        if (failCount > 0) {
+            log("移除不可用节点失败：" + lastErr, "err");
+            toast("移除失败：" + lastErr, "err");
+        }
     }
 
     /* ---------- 删除：行内二次确认（删除 → 确定）→ 灰卡保留 → 撤回图标恢复 ---------- */
@@ -5126,7 +5370,11 @@
      */
     function chainOnDeleteClick(node) {
         if (!state.chain.enabled || !node || !node.id) return;
-        if (chainDragState || chainPress) return;
+        if (chainDragState || chainPress || state.chain.removeFailedBusy) return;
+        if (state.chain.removeFailedConfirm) {
+            chainCancelRemoveFailedConfirm();
+            chainUpdateRemoveFailedBtn();
+        }
         if (state.chain.confirmDeleteId !== node.id) {
             chainClearDeleteConfirm();
             state.chain.confirmDeleteId = node.id;
@@ -5359,7 +5607,8 @@
                 host: node.host,
                 port: node.port,
                 username: node.username || "",
-                password: node.password || ""
+                password: node.password || "",
+                restore: true
             };
         } else {
             payload = {
@@ -5369,7 +5618,8 @@
                 host: node.host,
                 port: node.port,
                 username: node.username || "",
-                password: node.password || ""
+                password: node.password || "",
+                restore: true
             };
         }
         entry.restoring = true;
@@ -5397,7 +5647,15 @@
             return;
         }
         state.chain.removed = state.chain.removed.filter(function (it) { return it !== entry; });
-        var pos = Math.max(0, Math.min(Number(entry.index) || 0, state.chain.nodes.length));
+        /* 原下标扣掉仍处于待撤回状态、原位置在它之前的节点数：批量移除 / 多次删除后撤回仍能回到正确位置 */
+        var originalIndex = Number(entry.index) || 0;
+        var absentBefore = 0;
+        for (var ri = 0; ri < state.chain.removed.length; ri += 1) {
+            var other = state.chain.removed[ri];
+            if (!other || other === entry) continue;
+            if ((Number(other.index) || 0) < originalIndex) absentBefore += 1;
+        }
+        var pos = Math.max(0, Math.min(originalIndex - absentBefore, state.chain.nodes.length));
         state.chain.nodes.splice(pos, 0, saved);
         if (entry.status) state.chain.statuses[saved.id] = entry.status;
         log("已撤回删除并恢复链式节点「" + saved.name + "」", "ok");
@@ -6729,6 +6987,7 @@
             });
         }
         if (chainEl.btnTestAll) chainEl.btnTestAll.addEventListener("click", runSafely(testAllChainNodes));
+        if (chainEl.btnRemoveFailed) chainEl.btnRemoveFailed.addEventListener("click", runSafely(chainOnRemoveFailedClick));
 
         if (chainEl.modalClose) {
             chainEl.modalClose.addEventListener("click", function () {

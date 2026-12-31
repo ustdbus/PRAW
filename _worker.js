@@ -1,4 +1,4 @@
-const Version = '1.0', Build = '2026-12-30 19:12:11';
+const Version = '1.0', Build = '2026-12-31 15:08:42';
 /* =============================================================================
  * WARP订阅管理面板 — WARP -> mihomo 订阅生成（Cloudflare Workers / Pages 单文件后端）
  *
@@ -1427,7 +1427,7 @@ const IPS_JSON_TIMEOUT_MS = 3000;
 const IPS_JSON_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
 // mihomo 订阅模板：直接编辑下方 YAML 即可
-//（__PROXIES__ / __CHAIN_PROXIES__ / __NODE_NAMES__ / __VPNGATE_PROXIES__ / __LANDING_PROXIES__
+//（__PROXIES__ / __CHAIN_PROXIES__ / __NODE_NAMES__ / __VPNGATE_PROXIES__ / __LANDING_PROXIES__ / __AI_PROXIES__
 //  由 renderMihomoConfig 按行替换，注释行不参与替换）。
 const MIHOMO_TEMPLATE = `
 # ============================================================================
@@ -1444,11 +1444,11 @@ const MIHOMO_TEMPLATE = `
 #   节点名格式：协议-序号（不含端点，端点见各节点 server/port 字段）
 #   例：AmneziaWG-1 / MASQUE_H2-1 / MASQUE_H3-1（同协议内序号各自从 1 递增）
 #   协议固定三种：AmneziaWG、MASQUE_H2、MASQUE_H3（改标签见 PROTOCOL_* 常量）
-#   分组为「🚀 节点选择」（select）、「⚡ 自动选择」（url-test）、「🏠 落地选择」（select），定义见下方 proxy-groups。
-#   组名以 emoji 开头便于在客户端里一眼区分用途（组名含 emoji 与空格，YAML 里一律双引号）。
+#   分组依次为「🚀 节点选择」（select）、「⚡ 自动选择」（url-test）、「🤖 AI智能体」（select）、「🏠 落地选择」（select），定义见下方 proxy-groups。
+#   组名均以 emoji 开头便于一眼区分用途；组名含 emoji 与空格，YAML 里一律双引号（JSON.stringify 风格）。
 #   节点名含连字符与下划线（如 MASQUE_H2-1），流式列表里一律保持双引号（生成器已用 JSON.stringify 输出）。
 #
-# 占位符（只有这五个，名字固定，请勿新增第六个；按行替换，注释行不参与替换）：
+# 占位符（只有这六个，名字固定，请勿新增第七个；按行替换，注释行不参与替换）：
 #   __PROXIES__     位于 proxies: 之下，独占一行（保留 2 空格缩进）。
 #                   生成时被替换为节点列表项，每项以 "- " 开头、整体缩进 2 空格。
 #   __NODE_NAMES__  位于 proxy-groups 各分组的 proxies: 流式列表内（🚀 节点选择 / ⚡ 自动选择 各出现一次）。
@@ -1458,12 +1458,17 @@ const MIHOMO_TEMPLATE = `
 #   __VPNGATE_PROXIES__  位于 proxies: 之下（__CHAIN_PROXIES__ 行之后），独占一行（保留 2 空格缩进）。
 #                   生成时被替换为 VPN Gate OpenVPN 落地节点列表项；无可用节点时整行删除。
 #   __LANDING_PROXIES__  位于「🏠 落地选择」分组的 proxies: 行（独占该行的值位置）。
-#                   生成时被替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", 链式节点..., "🇦🇺 澳大利亚-住宅-1", ...]。
+#                   生成时被替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", 链式节点..., "🇦🇺 澳大利亚-住宅-1", ...]，
 #                   首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果）。
 #                   链式节点按 KV 数组顺序（默认添加顺序，可在管理面板拖拽调整）排在 VPN Gate 节点之前；
 #                   VPN Gate 成员先排序再添加：国家代码 ASCII 升序 → 住宅优先于机房 → 序号数值升序
 #                   （故 🇯🇵 日本-住宅-2 排在 🇯🇵 日本-住宅-10 前、🇯🇵 日本-住宅-* 全部排在 🇯🇵 日本-机房-* 前）。
 #                   排序只作用于 VPN Gate 部分，proxies: 里的节点定义顺序不变。
+#   __AI_PROXIES__      位于「🤖 AI智能体」分组的 proxies: 行（独占该行的值位置）。
+#                   生成时被替换为 ["🏠 落地选择"] 或 ["🏠 落地选择", 链式节点..., "🇦🇺 澳大利亚-住宅-1", ...]：
+#                   首项固定为「🏠 落地选择」= 默认跟随「🏠 落地选择」组的选择结果（两组都不动时落到 🚀 节点选择 → WARP）；
+#                   其余成员（链式 + VPN Gate 节点及排序、去重规则）与 __LANDING_PROXIES__ 完全一致；
+#                   列表不直接包含「🚀 节点选择」。无链式且无 VPN Gate 节点时退化为 ["🏠 落地选择"]。
 #
 # 校验（生成后必做，替换后的成品文件）：
 #   mihomo -t -f ./warp.yaml
@@ -1605,8 +1610,9 @@ proxies:
 # ---------------------------------------------------------------------------
 # 7. proxy-groups（分组名被 rules 与生成器引用，改名需同步改 rules）
 #    🚀 节点选择（手选）→ ⚡ 自动选择（测速）；两者均引用全部 WARP 节点，节点名自带协议 / 序号，便于手选与排障
+#    🤖 AI智能体（select，默认首项「🏠 落地选择」自动跟随其出口，其余成员同「🏠 落地选择」去掉首项后的列表）→ 统一承接国外 AI 服务流量
 #    🏠 落地选择（默认首项「🚀 节点选择」= 不套落地）→ 🚀 节点选择（沿用其结果）/ 某个落地节点（链式出口）
-#    组名以 emoji 开头便于一眼区分用途；组名含 emoji 与空格，必须双引号（JSON.stringify 风格）。
+#    组名均以 emoji 开头便于一眼区分用途；组名含 emoji 与空格，YAML 里一律双引号（JSON.stringify 风格）。
 # ---------------------------------------------------------------------------
 proxy-groups:
   # 主选择器：默认跟随「⚡ 自动选择」，也可手选具体节点或 DIRECT
@@ -1620,6 +1626,13 @@ proxy-groups:
     interval: 150
     tolerance: 50
     proxies: [__NODE_NAMES__]
+  # 统一分流国外 AI 服务：默认首项「🏠 落地选择」（自动跟随「🏠 落地选择」组的出口结果），
+  # 其余成员为全部链式代理与 VPN Gate 落地节点（与「🏠 落地选择」去掉首项后完全一致，不直接列 🚀 节点选择）。
+  # 场景 A（全局住宅）：只在「🏠 落地选择」选住宅落地节点，本组保持默认「🏠 落地选择」即自动走同一住宅出口。
+  # 场景 B（仅 AI 单独分流）：「🏠 落地选择」保持默认「🚀 节点选择」，只在本组直接选住宅/链式落地节点。
+  - name: "🤖 AI智能体"
+    type: select
+    proxies: __AI_PROXIES__
   # 住宅落地出口：默认首项（0 号）固定「🚀 节点选择」= 不追加落地（沿用 🚀 节点选择 的结果，保持原行为）；
   # 其余成员按「国家代码升序 → 住宅优先于机房 → 序号数值升序」排序后再添加（避免多国节点交错）；
   # 选中任一落地节点即链式：🚀 节点选择（WARP 载体，见节点块的 dialer-proxy）→ VPN Gate OpenVPN 出口
@@ -1690,9 +1703,18 @@ rule-providers:
     proxy: DIRECT
     path: ./ruleset/proxy-domain.yaml
     url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/geolocation-!cn.yaml"
+  # 国外 AI 服务综合规则（网站 / API / 模型 / 开发辅助工具，社区在线维护，覆盖 OpenAI/ChatGPT、Claude、Gemini、Copilot、Grok 等）
+  ai:
+    type: http
+    behavior: domain
+    format: yaml
+    interval: 86400
+    proxy: DIRECT
+    path: ./ruleset/ai.yaml
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ai-!cn.yaml"
 
 # ---------------------------------------------------------------------------
-# 9. rules（自上而下首次命中即生效，顺序不可变）
+# 9. rules（自上而下首次命中即生效，顺序不可变；AI 规则先于 proxy-domain 命中）
 #    RULE-SET 里的 name 必须与上方 rule-providers 的 key 逐字一致；
 #    target 必须是已存在的分组名，或内置策略 DIRECT / REJECT。
 # ---------------------------------------------------------------------------
@@ -1707,7 +1729,9 @@ rules:
   - RULE-SET,cn-domain,DIRECT
   # 国内 IP 直连（no-resolve：不触发额外 DNS 解析）
   - RULE-SET,cn-ip,DIRECT,no-resolve
-  # 境外域名走代理（先经「🏠 落地选择」：默认首项 🚀 节点选择 = 不套落地）
+  # 国外 AI 服务走「🤖 AI智能体」分组（默认 🏠 落地选择，自动跟随落地选择组出口；也可在该组单独选落地节点）
+  - RULE-SET,ai,🤖 AI智能体
+  # 其余境外域名走代理（先经「🏠 落地选择」：默认首项 🚀 节点选择 = 不套落地；AI 流量已在上方分流）
   - RULE-SET,proxy-domain,🏠 落地选择
   # geodata 兜底：国内 IP 仍直连
   - GEOIP,CN,DIRECT
@@ -2718,18 +2742,16 @@ function compareVpnGateNames(a, b) {
 }
 
 /**
- * 把「🏠 落地选择」分组的成员列表渲染成流式列表（`["🚀 节点选择"]` 或
- * `["🚀 节点选择", "我的落地-1", "🇦🇺 澳大利亚-住宅-1", "🇯🇵 日本-住宅-1", ...]`）。
- * 首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果，行为等价于「不套落地」）；
- * 其后依次是链式落地节点名（保持传入顺序 = KV 数组顺序，默认添加顺序、可在面板拖拽调整，不排序）与 VPN Gate 落地节点名
- * （先排序再添加：国家代码升序 → 住宅优先于机房 → 序号数值升序，见 compareVpnGateNames），
- * 避免多国节点交错、序号跳跃；空名（null / undefined / ""）照旧跳过；重复名只保留第一个；
- * 不修改传入数组。所有项（含首项）统一 JSON.stringify：组名含 emoji 与空格，带双引号才能被 YAML 正确解析。
- * @param {string[]} vpnGateNames VPN Gate 落地节点名列表（按 proxies 里的定义顺序传入，此处排序只影响本分组）
+ * 「🏠 落地选择」与「🤖 AI智能体」两组共享的落地成员名数组（不含任何组首项）：
+ * 依次是链式落地节点名（保持传入顺序 = KV 数组顺序，默认添加顺序、可在面板拖拽调整，不排序）与
+ * VPN Gate 落地节点名（先排序再添加：国家代码升序 → 住宅优先于机房 → 序号数值升序，见 compareVpnGateNames），
+ * 避免多国节点交错、序号跳跃；空名（null / undefined / ""）跳过；重复名只保留第一个；
+ * 「🚀 节点选择」被排除（避免 AI 组绕过落地选择直连 WARP，也避免落地组首项重复）；不修改传入数组。
+ * @param {string[]} vpnGateNames VPN Gate 落地节点名列表（按 proxies 里的定义顺序传入，此处排序只影响分组）
  * @param {string[]} [chainNames] 链式落地节点名列表（按当前节点顺序传入，保持原顺序）
- * @returns {string} 带方括号的流式列表文本；非数组/空数组时返回 `["🚀 节点选择"]`
+ * @returns {string[]} 去重后的落地节点名数组（顺序：链式传入顺序 → 排序后 VPN Gate）
  */
-function renderLandingProxies(vpnGateNames, chainNames = []) {
+function buildLandingMemberNames(vpnGateNames, chainNames = []) {
     const names = Array.isArray(vpnGateNames) ? vpnGateNames : [];
     // 复制（map 产生新数组）后再 filter + sort：绝不原地修改调用方传入的数组
     const sorted = names
@@ -2737,17 +2759,56 @@ function renderLandingProxies(vpnGateNames, chainNames = []) {
         .filter((text) => text !== "")
         .sort(compareVpnGateNames);
     const chain = Array.isArray(chainNames) ? chainNames : [];
-    const items = [JSON.stringify("🚀 节点选择")];
+    const members = [];
     const seen = new Set(["🚀 节点选择"]);
     for (const raw of chain) {
         const text = normalizeVpnGateName(raw);
         if (text === "" || seen.has(text)) continue;
         seen.add(text);
-        items.push(JSON.stringify(text));
+        members.push(text);
     }
     for (const text of sorted) {
         if (seen.has(text)) continue;
         seen.add(text);
+        members.push(text);
+    }
+    return members;
+}
+
+/**
+ * 把「🏠 落地选择」分组的成员列表渲染成流式列表（`["🚀 节点选择"]` 或
+ * `["🚀 节点选择", "我的落地-1", "🇦🇺 澳大利亚-住宅-1", "🇯🇵 日本-住宅-1", ...]`）。
+ * 首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果，行为等价于「不套落地」）；
+ * 其余成员由 buildLandingMemberNames 生成（链式保序 + VPN Gate 排序去重）。
+ * 所有项（含首项）统一 JSON.stringify：组名含 emoji 与空格，带双引号才能被 YAML 正确解析。
+ * @param {string[]} vpnGateNames VPN Gate 落地节点名列表（按 proxies 里的定义顺序传入，此处排序只影响本分组）
+ * @param {string[]} [chainNames] 链式落地节点名列表（按当前节点顺序传入，保持原顺序）
+ * @returns {string} 带方括号的流式列表文本；非数组/空数组时返回 `["🚀 节点选择"]`
+ */
+function renderLandingProxies(vpnGateNames, chainNames = []) {
+    const items = [JSON.stringify("🚀 节点选择")];
+    for (const text of buildLandingMemberNames(vpnGateNames, chainNames)) {
+        items.push(JSON.stringify(text));
+    }
+    return `[${items.join(", ")}]`;
+}
+
+/**
+ * 把「🤖 AI智能体」分组的成员列表渲染成流式列表（`["🏠 落地选择"]` 或
+ * `["🏠 落地选择", "我的落地-1", "🇦🇺 澳大利亚-住宅-1", ...]`）。
+ * 首项固定为「🏠 落地选择」（select 默认选索引 0，即默认跟随「🏠 落地选择」组的选择结果），
+ * 其余成员与 renderLandingProxies 去掉首项后一致（共用 buildLandingMemberNames 防止排序/过滤规则漂移；
+ * 仅在本函数内防御性过滤与组名相同/首项引用的脏数据项，保证 AI 组永不直接自引用）。
+ * @param {string[]} vpnGateNames VPN Gate 落地节点名列表（按 proxies 里的定义顺序传入）
+ * @param {string[]} [chainNames] 链式落地节点名列表（按当前节点顺序传入，保持原顺序）
+ * @returns {string} 带方括号的流式列表文本；非数组/空数组时返回 `["🏠 落地选择"]`
+ */
+function renderAiProxies(vpnGateNames, chainNames = []) {
+    const items = [JSON.stringify("🏠 落地选择")];
+    for (const text of buildLandingMemberNames(vpnGateNames, chainNames)) {
+        // 防御脏 KV（绕过 API 层 CHAIN_RESERVED_NAMES 校验）：跳过本组名「🤖 AI智能体」防自环，
+        // 跳过「🏠 落地选择」防与首项重复；只在 AI 侧过滤，不影响 renderLandingProxies 的历史行为
+        if (text === "🤖 AI智能体" || text === "🏠 落地选择") continue;
         items.push(JSON.stringify(text));
     }
     return `[${items.join(", ")}]`;
@@ -2769,7 +2830,7 @@ function normalizeProxyBlock(block) {
  * 按 MIHOMO_TEMPLATE 头部注释的占位符约定，把模板 + 节点数据渲染成最终订阅。
  * 按行处理并跳过注释行：模板头注释里写着占位符名本身，全局 replaceAll 会污染注释。
  *
- * 五个占位符（缺省参数保证旧调用方行为不变）：
+ * 六个占位符（缺省参数保证旧调用方行为不变）：
  *   - __PROXIES__          独占行，整体替换为 proxies 块；
  *   - __CHAIN_PROXIES__    独占行，有链式落地节点则替换为节点块（其前补 1 个空行，与 WARP 节点块
  *                          的分块风格一致），无则整行删除（不留空行）；
@@ -2777,8 +2838,12 @@ function normalizeProxyBlock(block) {
  *                          的分块风格一致），无则整行删除（不留空行）；
  *   - __NODE_NAMES__       行内替换为全部 WARP 节点名（🚀 节点选择 / ⚡ 自动选择 两组各一次）；
  *   - __LANDING_PROXIES__  行内替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", 链式节点..., "🇦🇺 澳大利亚-住宅-1", ...]；
- *                          首项固定「🚀 节点选择」，其后是链式节点（保持传入顺序）与 VPN Gate 节点
- *                          （先按国家代码升序 → 住宅优先于机房 → 序号数值升序排序，见 compareVpnGateNames）。
+ *                          只注入「🏠 落地选择」组的 proxies 行；首项固定「🚀 节点选择」，
+ *                          其后是链式节点（保持传入顺序）与 VPN Gate 节点
+ *                          （先按国家代码升序 → 住宅优先于机房 → 序号数值升序排序，见 compareVpnGateNames）；
+ *   - __AI_PROXIES__       只注入「🤖 AI智能体」组的 proxies 行，渲染为 ["🏠 落地选择", ...] 或 ["🏠 落地选择"]；
+ *                          首项固定「🏠 落地选择」（默认跟随「🏠 落地选择」组出口），其余成员与 __LANDING_PROXIES__
+ *                          去掉首项后完全一致（两组共享链式 + VPN Gate 部分，但首项不同）。
  *
  * @param {string} template MIHOMO_TEMPLATE 原文
  * @param {{proxies: string, nodeNames: string[], vpnGateProxies?: string, vpnGateNames?: string[],
@@ -2787,12 +2852,12 @@ function normalizeProxyBlock(block) {
  *        nodeNames: 平铺的节点名列表，注入 __NODE_NAMES__；
  *        chainProxies: 链式落地节点块文本（首字符为 "\n"，相邻节点块之间以 1 个空行分隔），
  *                      省略/空串时删除占位行；
- *        chainNames: 链式落地节点名列表（按当前节点顺序），注入 __LANDING_PROXIES__；
+ *        chainNames: 链式落地节点名列表（按当前节点顺序），注入 __LANDING_PROXIES__ 与 __AI_PROXIES__；
  *        vpnGateProxies: VPN Gate 节点块文本（首字符为 "\n"，相邻节点块之间以 1 个空行分隔），
  *                        省略/空串时删除占位行；
- *        vpnGateNames: VPN Gate 节点名列表（按 proxies 定义顺序传入），注入 __LANDING_PROXIES__；
+ *        vpnGateNames: VPN Gate 节点名列表（按 proxies 定义顺序传入），注入 __LANDING_PROXIES__ 与 __AI_PROXIES__；
  *                        渲染时先排序再添加（国家代码升序 → 住宅优先于机房 → 序号数值升序），
- *                        首项固定为「🚀 节点选择」；传入数组不会被原地修改
+ *                        两组首项分别为「🚀 节点选择」与「🏠 落地选择」；传入数组不会被原地修改
  * @returns {string} 可被 mihomo 直接加载的完整 YAML
  */
 function renderMihomoConfig(template, {
@@ -2806,6 +2871,7 @@ function renderMihomoConfig(template, {
     if (!proxies || !proxies.trim()) throw new Error("proxies block is empty");
     const names = renderNodeNames(nodeNames);
     const landing = renderLandingProxies(vpnGateNames, chainNames);
+    const aiLanding = renderAiProxies(vpnGateNames, chainNames);
     const gateBlock = normalizeProxyBlock(vpnGateProxies);
     const chainBlock = normalizeProxyBlock(chainProxies);
     const lines = [];
@@ -2836,7 +2902,7 @@ function renderMihomoConfig(template, {
             }
             continue;
         }
-        lines.push(line.split("__NODE_NAMES__").join(names).split("__LANDING_PROXIES__").join(landing));
+        lines.push(line.split("__NODE_NAMES__").join(names).split("__LANDING_PROXIES__").join(landing).split("__AI_PROXIES__").join(aiLanding));
     }
     const out = lines.join("\n");
     const dataLines = out
@@ -2851,20 +2917,21 @@ function renderMihomoConfig(template, {
 /**
  * 生成最终订阅 YAML：按端点配置交叉展开生成全部 WARP 节点，填充策略组与节点名，
  * 并把链式落地节点（socks5 / http / https）与已选点的 VPN Gate OpenVPN 落地节点（带 name）
- * 拼进 proxies 与「🏠 落地选择」分组。
+ * 拼进 proxies、「🏠 落地选择」与「🤖 AI智能体」分组（两组共享同一批链式 + VPN Gate 成员，首项分别为
+ * 「🚀 节点选择」与「🏠 落地选择」，即 AI 组默认跟随落地选择组的出口）。
  * 节点块排版：WARP 块之间、链式块之间、落地节点块之间，以及相邻两类节点块之间，
  * 均以恰好 1 个空行分隔（空行对 YAML 合法，便于人眼分辨相邻节点块）。
  * @param {object} wg AmneziaWG 设备记录
  * @param {object} masque MASQUE 设备记录
  * @param {object[]} [vpnGateNodes] 已选点的 VPN Gate 节点数组（元素含 name 与渲染所需字段）；
- *        省略/空数组时「🏠 落地选择」不含 VPN Gate 成员，输出为 WARP 节点 + 3 个分组；
+ *        省略/空数组时「🏠 落地选择」与「🤖 AI智能体」不含 VPN Gate 成员，输出为 WARP 节点 + 4 个分组；
  *        数组顺序 = proxies: 里的落地节点定义顺序（库存 + 上游合并顺序），此处不做排序；
- *        「🏠 落地选择」成员列表另由 renderLandingProxies 排序（国家代码升序 → 住宅优先于机房 →
- *        序号数值升序，首项固定「🚀 节点选择」），两者顺序可以不同
+ *        两组内的 VPN Gate 成员列表另由 renderLandingProxies / renderAiProxies 排序（国家代码升序 →
+ *        住宅优先于机房 → 序号数值升序，首项分别固定为「🚀 节点选择」「🏠 落地选择」），与定义顺序可以不同
  * @param {object} [endpoints] 端点配置（缺省用内置 CFG.endpoints；可为在线拉取后的合并结果）
  * @param {boolean} [includeIpv6] 是否为 IPv6 来源请求（为 true 时追加各协议 ipv6s 补充节点）
  * @param {object[]} [chainNodes] 链式落地节点数组（按当前节点顺序传入，直接决定 proxies 与
- *        「🏠 落地选择」里的相对顺序）；省略/空数组时输出与改动前保持等价
+ *        「🏠 落地选择」「🤖 AI智能体」里的相对顺序）；省略/空数组时不含链式节点
  * @returns {string} 可被 mihomo 直接加载的完整 YAML（确定性输出，无时间戳）
  */
 function 生成完整配置(wg, masque, vpnGateNodes = [], endpoints = CFG.endpoints, includeIpv6 = false, chainNodes = []) {
@@ -4474,7 +4541,7 @@ async function handleStats(env, method = "GET", ua = "") {
  * 订阅渲染：YAML 分支里渲染为 mihomo socks5 / http 节点（https => http + tls + skip-cert-verify +
  *   alpn: ["http/1.1"]，强制只协商 HTTP/1.1 以防客户端回落到 h2），
  *   均带 dialer-proxy: "🚀 节点选择"；按 KV 数组顺序（默认添加顺序，PATCH /api/chain 可重排）排在
- *   VPN Gate 节点之前进入「🏠 落地选择」分组。
+ *   VPN Gate 节点之前进入「🏠 落地选择」分组与「🤖 AI智能体」分组（两组成员列表一致）。
  *   小火箭订阅不含链式节点。
  * ========================================================================== */
 
@@ -4495,6 +4562,7 @@ const CHAIN_CHECK_TARGET_PORT = 443;
 const CHAIN_RESERVED_NAMES = new Set([
     "🚀 节点选择",
     "⚡ 自动选择",
+    "🤖 AI智能体",
     "🏠 落地选择",
     "DIRECT",
     "REJECT",
@@ -5718,7 +5786,8 @@ async function handleChainList(env) {
  * 顺序：校验字段 → 轻量查重（不发网络）→ 验证（携带有效 verifyToken 则免重复验证，否则后端重新验证）
  * → 互斥区重读 KV / 定名 / 查重 / 写入。
  * source 只影响命名（custom 用 name，cm 用 baseName 自动编号），**不再决定是否跳过验证**：
- * 没有 / 无效 / 过期的 verifyToken 一律由后端重新执行代理可用性验证。
+ * 没有 / 无效 / 过期的 verifyToken 一律由后端重新执行代理可用性验证；
+ * 例外：撤回删除（restore=true）属于恢复已存在节点，跳过验证直接写回 KV。
  * @param {object} env Worker 环境
  * @param {Request} request 原始请求
  * @returns {Promise<Response>}
@@ -5752,10 +5821,11 @@ async function handleChainAdd(env, request) {
     }
 
     // 添加前验证：只有服务端签发且仍在有效期内的 verifyToken 才能免重复验证；
-    // 没有 / 无效 / 过期一律由后端重新验证（custom 与 cm 走同一段逻辑，source 不再是开关）
+    // 没有 / 无效 / 过期一律由后端重新验证（custom 与 cm 走同一段逻辑，source 不再是开关）。
+    // 撤回删除（restore=true）：恢复的是删除前已存在的节点，跳过代理可用性验证直接写回 KV。
     const rawToken = typeof payload.verifyToken === "string" ? payload.verifyToken.trim() : "";
-    let verified = false;
-    if (rawToken && rawToken.length <= 512) {
+    let verified = payload.restore === true;
+    if (!verified && rawToken && rawToken.length <= 512) {
         verified = await verifyChainVerifyToken(env, proxy, rawToken);
     }
     if (!verified) {

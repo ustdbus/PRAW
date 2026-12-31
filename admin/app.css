@@ -3524,11 +3524,22 @@ html[data-theme="dark"] .net-flag { opacity: 0.30; }
 }
 
 /* 与 .danger-zone .btn / .cred-actions .btn 同一套关键操作按钮规格；
-   同组的「全部测试」也走这条规则，两个按钮等宽同高 */
+   同组的「全部测试 / 失效移除」也走这条规则，按钮等宽同高 */
 .chain-head-actions .btn {
     min-height: 42px;
     min-width: 120px;
     padding: 0 12px;
+}
+
+/* 失效移除：仅存在不可用节点时高亮可点；否则置灰禁用 */
+.chain-head-actions .btn.btn-danger:disabled,
+.chain-head-actions .btn.btn-danger-solid:disabled {
+    border-color: var(--line);
+    background: var(--surface);
+    color: var(--muted);
+    box-shadow: none;
+    opacity: 0.55;
+    cursor: not-allowed;
 }
 
 .chain-meta {
