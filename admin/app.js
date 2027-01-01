@@ -822,9 +822,18 @@
         }
     }
 
+    /** 按后端构建号刷新链式面板小字：>= 阈值补 OpenRung，否则恢复原文案。 */
+    function updateChainSubtitle(build) {
+        var node = $("chain-subtitle");
+        if (!node) return;
+        var num = typeof build === "number" && isFinite(build) ? build : 0;
+        node.textContent = num >= CHAIN_OPENRUNG_MIN_BUILD ? CHAIN_SUBTITLE_WITH_OPENRUNG : CHAIN_SUBTITLE_DEFAULT;
+    }
+
     function loadVersion() {
         /* 先复位为兜底版本号：避免重试 / 换数据源时残留上一次的旧值。 */
         showVersion(DEFAULT_VERSION);
+        updateChainSubtitle(0);
         /* 整条链包 try：同步抛错也不能从 boot() 冒出未捕获异常。 */
         try {
             requestPublicVersionJson().then(function (body) {
@@ -832,16 +841,19 @@
                 showVersion(body ? shortVersion(body.Version) : "");
                 state.chain.version = versionText;
                 state.chain.build = chainBuildNumber(versionText);
+                updateChainSubtitle(state.chain.build);
                 // 版本门控：只有后端构建号达标才展示并初始化链式管理；
                 // /version 失败 / 格式非法 / 最后一段非数字时保持隐藏，且不发起任何链式请求。
                 if (state.chain.build >= CHAIN_MIN_BUILD) enableChainPanel();
             }).catch(function () {
                 /* 网络异常 / 链上抛错：回落到兜底版本号 */
                 showVersion(DEFAULT_VERSION);
+                updateChainSubtitle(0);
             });
         } catch (e) {
             /* 同步抛错：回落到兜底版本号，不影响面板其它加载 */
             showVersion(DEFAULT_VERSION);
+            updateChainSubtitle(0);
         }
     }
 
@@ -1102,11 +1114,12 @@
         }
     ];
 
-    /* 每张卡独立维护脱敏偏好与本轮测试状态（不写 localStorage，每次进页面默认脱敏） */
+    /* 每张卡独立维护脱敏偏好与本轮测试状态（不写 localStorage，每次进页面默认脱敏）；
+     * animToken / animRaf 是该卡 IP 切换动效的句柄：token 变更即代表旧动画作废。 */
     var netState = {
-        cn: { masked: true, data: null, status: "loading", round: 0, controllers: [] },
-        overseas: { masked: true, data: null, status: "loading", round: 0, controllers: [] },
-        outside: { masked: true, data: null, status: "loading", round: 0, controllers: [] }
+        cn: { masked: true, data: null, status: "loading", round: 0, controllers: [], animToken: 0, animRaf: 0 },
+        overseas: { masked: true, data: null, status: "loading", round: 0, controllers: [], animToken: 0, animRaf: 0 },
+        outside: { masked: true, data: null, status: "loading", round: 0, controllers: [], animToken: 0, animRaf: 0 }
     };
 
     var NET_UI = {
@@ -1162,12 +1175,273 @@
         }
     }
 
+    /* ---------------------- IP 脱敏（按位等长）与切换动效 ---------------------- */
+
+    /** 把被遮蔽片段按字符 1:1 换成星号（原位数不变，空串仍为空串）。 */
+    function maskStarsFor(seg) {
+        var s = String(seg === null || seg === undefined ? "" : seg);
+        var out = "";
+        for (var i = 0; i < s.length; i++) {
+            out += "*";
+        }
+        return out;
+    }
+
+    /**
+     * IPv4 脱敏：首段明文，其余每段按实际位数打星。
+     * 例：104.28.198.174 → first="104"、rest=".**.***.***"（拼接后仍是 14 字符）。
+     */
+    function maskIpv4ForDisplay(ip) {
+        var parts = String(ip === null || ip === undefined ? "" : ip).split(".");
+        var first = parts.length ? parts[0] : "";
+        var rest = "";
+        for (var i = 1; i < parts.length; i++) {
+            rest += "." + maskStarsFor(parts[i]);
+        }
+        return { first: first, rest: rest };
+    }
+
+    /**
+     * IPv6 脱敏：首段明文，其余每组按实际位数打星；空组（:: 压缩段）保持为空。
+     * 例：2408:8207:1a2b::1 → first="2408"、rest=":****:****::*"。
+     */
+    function maskIpv6ForDisplay(ip) {
+        var parts = String(ip === null || ip === undefined ? "" : ip).split(":");
+        var first = parts.length ? parts[0] : "";
+        var rest = "";
+        for (var i = 1; i < parts.length; i++) {
+            rest += ":" + maskStarsFor(parts[i]);
+        }
+        return { first: first, rest: rest };
+    }
+
+    /**
+     * 脱敏显示统一入口：返回 { first, rest }，拼接后与明文等长。
+     * 兜底：含冒号走 IPv6，含点走 IPv4（段数异常时同样只保留首段、其余按位打星），
+     * 首段为空（如 ::1）时首段保持为空其余照常打星，绝不回落成完整明文；
+     * 既无点也无冒号的异常值整串打星。
+     */
+    function maskIpForDisplay(ip) {
+        var s = String(ip === null || ip === undefined ? "" : ip);
+        if (!s) return { first: "", rest: "" };
+        if (s.indexOf(":") !== -1) return maskIpv6ForDisplay(s);
+        if (s.indexOf(".") !== -1) return maskIpv4ForDisplay(s);
+        return { first: "", rest: maskStarsFor(s) };
+    }
+
+    /**
+     * 取 IP 的首段明文（第一个 "." / ":" 之前的部分）。
+     * 首段在明文态与脱敏态下都是明文、从未被遮蔽，因此它不参与切换动效（动画全程静止）。
+     * 没有任何分隔符时返回 ""（整串都属于变化部分）。
+     * 例：104.28.198.174 → "104"；2408:8207:1a2b::1 → "2408"；::1 → ""；abc → ""。
+     */
+    function netIpPrefixFor(ip) {
+        var s = String(ip === null || ip === undefined ? "" : ip);
+        var dot = s.indexOf(".");
+        var colon = s.indexOf(":");
+        var cut = -1;
+        if (dot !== -1 && colon !== -1) cut = Math.min(dot, colon);
+        else if (dot !== -1) cut = dot;
+        else if (colon !== -1) cut = colon;
+        if (cut < 0) return "";
+        return s.slice(0, cut);
+    }
+
+    /** 该卡当前状态下的 IP 展示文本：明文 = 完整 IP；脱敏 = 首段明文 + 按位星号。 */
+    function netIpDisplayFor(key) {
+        var st = netState[key];
+        if (!st || !st.data || !st.data.ip) return null;
+        var ip = String(st.data.ip);
+        if (!st.masked) return { first: ip, rest: "" };
+        return maskIpForDisplay(ip);
+    }
+
+    /* 切换动效：逐字符乱序收敛（思路同 demo/edt前端.html 的 UUID snippet reveal
+     * —— sin 哈希取随机字符 + requestAnimationFrame + easeOutCubic 逐位锁定）。
+     * 重入约束：每张卡独立维护 animToken / animRaf；再次切换、或 renderNetCard 因
+     * loading / error / 新数据重渲染时都先 cancelNetIpAnim 作废旧 token，过期帧直接丢弃。 */
+
+    var NET_SCRAMBLE_CHARSET = "01<>/\\{}[]=+-_*#@$%&ABCDEFGHJKLMNPQRSTUVWXYZ";
+    var NET_IP_ANIM_MS = 520;
+    /* 单次动效的最大帧数：正常 60Hz 下约 30 帧即可跑完，超限说明环境桩异常（如同步 rAF），直接收尾 */
+    var NET_IP_ANIM_MAX_FRAMES = 240;
+
+    /** 第 seed 位在进度 progress 处的乱序字符（确定性伪随机，同输入必得同输出）。 */
+    function netScrambleChar(seed, progress) {
+        var v = Math.abs(Math.sin((seed + 1) * 12.9898 + progress * 78.233)) * 43758.5453;
+        return NET_SCRAMBLE_CHARSET.charAt(Math.floor(v) % NET_SCRAMBLE_CHARSET.length);
+    }
+
+    /**
+     * 生成进度 progress(0~1) 的乱序帧：与目标等长，"." / ":" 分隔符全帧不变，
+     * 其余位置先乱序、随进度逐位锁定；progress >= 1 时严格等于目标串。
+     */
+    function buildNetScrambleFrame(target, progress) {
+        var safe = String(target === null || target === undefined ? "" : target);
+        if (!safe) return "";
+        var p = Number(progress);
+        if (!(p > 0)) p = 0;
+        if (p > 1) p = 1;
+        var n = safe.length;
+        var revealEdge = Math.floor(n * p);
+        var scrambleZone = Math.max(1, Math.floor((1 - p) * 8));
+        var out = "";
+        for (var i = 0; i < n; i++) {
+            var ch = safe.charAt(i);
+            if (ch === "." || ch === ":") {
+                out += ch;    /* 分隔符永不变形，保证 IP 结构可读 */
+                continue;
+            }
+            if (i < revealEdge - scrambleZone) {
+                out += ch;
+            } else if (i <= revealEdge + scrambleZone) {
+                out += (p > 0.98 ? ch : netScrambleChar(i, p));
+            } else {
+                out += netScrambleChar(i + 17, p);
+            }
+        }
+        return out;
+    }
+
+    /** 毫秒时钟：优先 window.performance.now，缺失时退化到 Date。 */
+    function netNowMs() {
+        try {
+            if (window.performance && typeof window.performance.now === "function") {
+                return window.performance.now();
+            }
+        } catch (e) {
+            /* 忽略：退化到 Date */
+        }
+        return new Date().getTime();
+    }
+
+    /** 是否命中系统「减少动效」偏好（不支持 matchMedia 的环境视为否）。 */
+    function netPrefersReducedMotion() {
+        try {
+            if (typeof window.matchMedia === "function") {
+                var mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+                return !!(mq && mq.matches);
+            }
+        } catch (e) {
+            /* 忽略：按无偏好处理 */
+        }
+        return false;
+    }
+
+    /** 取消该卡正在进行的 IP 切换动效并作废旧 token（可重复调用）。 */
+    function cancelNetIpAnim(key) {
+        var st = netState[key];
+        if (!st) return;
+        st.animToken = (st.animToken || 0) + 1;
+        if (st.animRaf) {
+            var raf = st.animRaf;
+            st.animRaf = 0;
+            if (typeof window.cancelAnimationFrame === "function") {
+                try {
+                    window.cancelAnimationFrame(raf);
+                } catch (e) {
+                    /* 桩不支持时忽略，token 已作废 */
+                }
+            }
+        }
+    }
+
+    /**
+     * 播放该卡 IP 尾段的乱序收敛动效（仅用户切换脱敏/明文时调用）。
+     * 首段 prefix 两种状态下都是明文、不参与乱序：动画全程 ipFirst 恒等于 prefix，
+     * 只有 tail = targetFirst 去掉首段后的尾部 + targetRest 逐位乱序收敛。
+     * @param {string} key 卡片 key
+     * @param {string} prefix 首段明文（取自完整 IP 的 netIpPrefixFor，缺失则按该卡完整 IP 兜底推导）
+     * @param {string} targetFirst 终态写入 ipFirst 的文本（明文态即完整 IP）
+     * @param {string} targetRest 终态写入 ipMask 的文本（脱敏态即按位星号串）
+     * @returns {boolean} true = 动效已接管 ipFirst / ipMask 的文本写入；false = 由调用方写终态。
+     */
+    function startNetIpAnim(key, prefix, targetFirst, targetRest) {
+        var st = netState[key];
+        var u = NET_UI[key];
+        if (!st || !u) return false;
+        var headText = String(targetFirst === null || targetFirst === undefined ? "" : targetFirst);
+        var tailText = String(targetRest === null || targetRest === undefined ? "" : targetRest);
+        var target = headText + tailText;
+        if (!target) return false;
+        /* 首段必须取自完整 IP；调用方未传时（null/undefined）按该卡当前完整 IP 兜底 */
+        var stillPrefix = (prefix === null || prefix === undefined)
+            ? netIpPrefixFor(st.data ? st.data.ip : "")
+            : String(prefix);
+        var splitAt = Math.min(stillPrefix.length, headText.length);
+        stillPrefix = headText.slice(0, splitAt);   /* 与目标首段严格同源，避免越界错位 */
+        var tail = headText.slice(splitAt) + tailText;   /* 被乱序的尾段目标（如 ".28.198.174" / ".**.***.***"） */
+        if (!tail) return false;
+        /* 无 requestAnimationFrame（老浏览器 / vm 测试桩）或用户要求减少动效：交回直接写终态 */
+        if (typeof window.requestAnimationFrame !== "function") return false;
+        if (netPrefersReducedMotion()) return false;
+
+        cancelNetIpAnim(key);
+        var token = st.animToken;
+        var startAt = null;
+        var frames = 0;
+        var done = false;
+
+        function paintTail(text) {
+            /* 首段全程静止：它在明/密两态都是明文，不参与乱序 */
+            if (u.ipFirst) u.ipFirst.textContent = stillPrefix;
+            if (u.ipMask) u.ipMask.textContent = text;
+        }
+
+        function finish() {
+            done = true;
+            st.animRaf = 0;
+            /* 终态严格写回目标明文/掩码（含 *）：明文态整串进 ipFirst、ipMask 置空 */
+            if (u.ipFirst) u.ipFirst.textContent = headText;
+            if (u.ipMask) u.ipMask.textContent = tailText;
+        }
+
+        function onFrame(stamp) {
+            if (done || token !== st.animToken) return;   /* 过期帧直接丢弃，避免覆盖新状态 */
+            frames += 1;
+            if (frames > NET_IP_ANIM_MAX_FRAMES) {
+                finish();
+                return;
+            }
+            var now = (typeof stamp === "number" && isFinite(stamp)) ? stamp : netNowMs();
+            if (startAt === null) startAt = now;
+            var p = (now - startAt) / NET_IP_ANIM_MS;
+            if (!(p > 0)) p = 0;
+            if (p >= 1) {
+                finish();
+                return;
+            }
+            paintTail(buildNetScrambleFrame(tail, 1 - Math.pow(1 - p, 3)));
+            var nextId = window.requestAnimationFrame(onFrame);
+            /* 同步 rAF 桩会在本行之前跑完整个动效（finish 已把句柄清零），此处不得回写非零值 */
+            if (!done && token === st.animToken) st.animRaf = nextId;
+        }
+
+        paintTail(buildNetScrambleFrame(tail, 0));   /* 首帧即乱序尾段，首段仍静止，避免先闪终态 */
+        var rafId = window.requestAnimationFrame(onFrame);
+        if (!done && token === st.animToken) st.animRaf = rafId;
+        return true;
+    }
+
+    /** 用户切换脱敏/明文：先切状态并写终态，再播放尾段乱序收敛动效（动效不可用时终态即结果）。 */
+    function toggleNetMask(key) {
+        var st = netState[key];
+        if (!st || st.status !== "success" || !st.data || !st.data.ip) return;
+        st.masked = !st.masked;
+        renderNetCard(key);
+        var shown = netIpDisplayFor(key);
+        if (shown) startNetIpAnim(key, netIpPrefixFor(st.data.ip), shown.first, shown.rest);
+    }
+
     /** 按当前状态渲染单张网络卡（只写 textContent / className / hidden / style / 属性，不写 innerHTML）。 */
     function renderNetCard(key) {
         var meta = netMetaByKey(key);
         var st = netState[key];
         var u = NET_UI[key];
         if (!st || !u) return;
+
+        /* 任何重渲染（loading / error / 新一轮测试结果）都先作废该卡进行中的 IP 切换动效 */
+        cancelNetIpAnim(key);
 
         var isLoading = st.status === "loading";
         var isError = st.status === "error" || (!isLoading && !(st.data && st.data.ip));
@@ -1218,21 +1492,9 @@
         var colo = String(data.colo || "") || "---";
         var masked = !!st.masked;
         var isV6 = ip.indexOf(":") !== -1;
-        var first = ip;
-        var rest = "";
-
-        if (masked) {
-            if (isV6) {
-                first = ip.split(":")[0] || ip;
-                rest = ":****:****:****";
-            } else {
-                var parts = ip.split(".");
-                if (parts.length === 4) {
-                    first = parts[0];
-                    rest = ".***.***.***";
-                }
-            }
-        }
+        var shown = netIpDisplayFor(key);
+        var first = shown ? shown.first : ip;
+        var rest = shown ? shown.rest : "";
 
         setClass(u.card, "stat stat-net");
         if (u.card) u.card.setAttribute("title", "最快响应源：" + (data.src || loc) + " · 点击卡片切换脱敏");
@@ -1427,10 +1689,11 @@
         if (!u || !u.card || !u.ipBtn || !u.eye) return;
 
         u.card.addEventListener("click", function (ev) {
-            if (ev && ev.target === u.ipBtn) return;
+            /* 点复制按钮本体或其内部文本 span 都算「复制」：不得同时切换脱敏；
+             * 桩环境可能没有 contains，保留存在性判断。 */
+            if (ev && (ev.target === u.ipBtn || (u.ipBtn.contains && u.ipBtn.contains(ev.target)))) return;
             if (st.status !== "success") return;
-            st.masked = !st.masked;
-            renderNetCard(key);
+            toggleNetMask(key);
         });
 
         u.card.addEventListener("keydown", function (ev) {
@@ -1438,15 +1701,13 @@
             if (ev.key !== "Enter" && ev.key !== " " && ev.keyCode !== 13 && ev.keyCode !== 32) return;
             if (typeof ev.preventDefault === "function") ev.preventDefault();
             if (st.status !== "success") return;
-            st.masked = !st.masked;
-            renderNetCard(key);
+            toggleNetMask(key);
         });
 
         u.eye.addEventListener("click", function (ev) {
             if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
             if (st.status !== "success") return;
-            st.masked = !st.masked;
-            renderNetCard(key);
+            toggleNetMask(key);
         });
 
         u.ipBtn.addEventListener("click", function (ev) {
@@ -3255,6 +3516,10 @@
     /* 版本门控阈值：/version 的 Version 最后一段数字 >= 该值才展示链式管理。
        旧版后端没有 /api/check、/api/chain，隐藏状态下不发起任何链式请求。 */
     var CHAIN_MIN_BUILD = 20261227160310;
+    /* OpenRung 内置提示门槛：后端构建号 >= 20261231234000 时在链式面板小字里补充 OpenRung 说明。 */
+    var CHAIN_OPENRUNG_MIN_BUILD = 20261231234000;
+    var CHAIN_SUBTITLE_DEFAULT = "已内置 VPN Gate 住宅节点链式代理";
+    var CHAIN_SUBTITLE_WITH_OPENRUNG = "已内置 VPN Gate 住宅节点与 OpenRung 节点链式代理";
 
     /* CM 代理池三个列表（第三方源，走 fetchWithAutoMirror 多源抢占拉取）
        前端自动汇总三种协议，不再让用户选协议 */
@@ -5711,7 +5976,27 @@
 
     function chainHostLooksValid(host) {
         if (!host || host.length > 253) return false;
-        return /^[A-Za-z0-9._:\-]+$/.test(host);
+        if (!/^[A-Za-z0-9._:\-]+$/.test(host)) return false;
+        if (host.indexOf(":") >= 0) return true; // IPv6 由后端 URL 解析做最终判定
+        // 与后端 normalizeChainHost 同规则：小写、去末尾根点后逐标签校验，
+        // 空标签 / 连字符开头结尾 / 纯数字但不是严格点分四段一律不合法。
+        var name = host.toLowerCase();
+        if (name.charAt(name.length - 1) === ".") name = name.slice(0, -1);
+        if (!name) return false;
+        var labels = name.split(".");
+        var allNumeric = true;
+        for (var i = 0; i < labels.length; i += 1) {
+            var label = labels[i];
+            if (!label || label.length > 63 || label.charAt(0) === "-" || label.charAt(label.length - 1) === "-") return false;
+            if (!/^\d+$/.test(label)) allNumeric = false;
+        }
+        if (allNumeric) {
+            if (labels.length !== 4) return false;
+            for (var j = 0; j < labels.length; j += 1) {
+                if ((labels[j].length > 1 && labels[j].charAt(0) === "0") || Number(labels[j]) > 255) return false;
+            }
+        }
+        return true;
     }
 
     /** 校验自定义表单里的代理字段（不含名称）；返回 {error, payload}。 */

@@ -1,4 +1,4 @@
-const Version = '1.0', Build = '2026-12-31 15:08:42';
+const Version = '1.0', Build = '2026-12-31 23:40:00';
 /* =============================================================================
  * WARP订阅管理面板 — WARP -> mihomo 订阅生成（Cloudflare Workers / Pages 单文件后端）
  *
@@ -95,7 +95,7 @@ const KV_SUB_TOKEN = "auth:subToken";
 // 注：登录失败计数不再落 KV，改为 isolate 级内存 Map（第 11.1 节 LOGIN_FAIL_STORE）。
 // 旧版本曾写入的登录失败计数 KV 键已废弃，本版本对它不再有任何读 / 写 / 删操作。
 // VPN Gate 落地节点库存快照：{at, nodes}（详见第 8.2 节）。每次 YAML /sub 先直读它，
-// 上游成功后立刻用最新版（≤24 个）原样覆写，不设过期；上游失败保持原样。
+// 上游成功后立刻用最新版（全部有效节点，不设数量上限）原样覆写，不设过期；上游失败保持原样。
 // v2：KV 键沿用 v2；节点展示名升级为「<国旗> <中文国名>-<住宅/机房>-<n>」（国旗与国名间有一个空格，如 🇯🇵 日本-住宅-1），
 // 旧 key（VPNGate-CC-n 命名）不再读取；v2 库存里的旧名（JP住宅-1）读入时自动迁移成新展示名
 const KV_VPNGATE = "vpngate:pool:v2";
@@ -1427,7 +1427,7 @@ const IPS_JSON_TIMEOUT_MS = 3000;
 const IPS_JSON_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
 // mihomo 订阅模板：直接编辑下方 YAML 即可
-//（__PROXIES__ / __CHAIN_PROXIES__ / __NODE_NAMES__ / __VPNGATE_PROXIES__ / __LANDING_PROXIES__ / __AI_PROXIES__
+//（__PROXIES__ / __CHAIN_PROXIES__ / __OPENRUNG_PROXIES__ / __NODE_NAMES__ / __VPNGATE_PROXIES__ / __LANDING_PROXIES__ / __AI_PROXIES__
 //  由 renderMihomoConfig 按行替换，注释行不参与替换）。
 const MIHOMO_TEMPLATE = `
 # ============================================================================
@@ -1448,27 +1448,30 @@ const MIHOMO_TEMPLATE = `
 #   组名均以 emoji 开头便于一眼区分用途；组名含 emoji 与空格，YAML 里一律双引号（JSON.stringify 风格）。
 #   节点名含连字符与下划线（如 MASQUE_H2-1），流式列表里一律保持双引号（生成器已用 JSON.stringify 输出）。
 #
-# 占位符（只有这六个，名字固定，请勿新增第七个；按行替换，注释行不参与替换）：
+# 占位符（只有这七个，名字固定，请勿新增第八个；按行替换，注释行不参与替换）：
 #   __PROXIES__     位于 proxies: 之下，独占一行（保留 2 空格缩进）。
 #                   生成时被替换为节点列表项，每项以 "- " 开头、整体缩进 2 空格。
 #   __NODE_NAMES__  位于 proxy-groups 各分组的 proxies: 流式列表内（🚀 节点选择 / ⚡ 自动选择 各出现一次）。
 #                   生成时被替换为 "节点A", "节点B" 形式的逗号分隔带引号列表。
 #   __CHAIN_PROXIES__    位于 proxies: 之下（__PROXIES__ 行之后），独占一行（保留 2 空格缩进）。
 #                   生成时被替换为链式落地节点（socks5 / http / https）列表项；无节点时整行删除。
-#   __VPNGATE_PROXIES__  位于 proxies: 之下（__CHAIN_PROXIES__ 行之后），独占一行（保留 2 空格缩进）。
+#   __OPENRUNG_PROXIES__ 位于 proxies: 之下（__CHAIN_PROXIES__ 行之后），独占一行（保留 2 空格缩进）。
+#                   生成时被替换为 OpenRung VLESS Reality 落地节点列表项；无可用节点时整行删除。
+#   __VPNGATE_PROXIES__  位于 proxies: 之下（__OPENRUNG_PROXIES__ 行之后），独占一行（保留 2 空格缩进）。
 #                   生成时被替换为 VPN Gate OpenVPN 落地节点列表项；无可用节点时整行删除。
 #   __LANDING_PROXIES__  位于「🏠 落地选择」分组的 proxies: 行（独占该行的值位置）。
-#                   生成时被替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", 链式节点..., "🇦🇺 澳大利亚-住宅-1", ...]，
-#                   首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果）。
-#                   链式节点按 KV 数组顺序（默认添加顺序，可在管理面板拖拽调整）排在 VPN Gate 节点之前；
-#                   VPN Gate 成员先排序再添加：国家代码 ASCII 升序 → 住宅优先于机房 → 序号数值升序
+#                   生成时被替换为 ["🚀 节点选择", ...]：首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果），
+#                   其余成员依次为「自选的链式代理 → OpenRung 节点 → VPN Gate 住宅节点」（🏠 落地选择 / AI 智能体 指分组本身，不自我引用）：
+#                   链式节点按 KV 数组顺序（默认添加顺序，可在管理面板拖拽调整）排在最前；
+#                   OpenRung 节点保持 broker 排名顺序排在链式之后、VPN Gate 之前；
+#                   VPN Gate 成员最后添加，且先排序再添加：国家代码 ASCII 升序 → 住宅优先于机房 → 序号数值升序
 #                   （故 🇯🇵 日本-住宅-2 排在 🇯🇵 日本-住宅-10 前、🇯🇵 日本-住宅-* 全部排在 🇯🇵 日本-机房-* 前）。
 #                   排序只作用于 VPN Gate 部分，proxies: 里的节点定义顺序不变。
 #   __AI_PROXIES__      位于「🤖 AI智能体」分组的 proxies: 行（独占该行的值位置）。
-#                   生成时被替换为 ["🏠 落地选择"] 或 ["🏠 落地选择", 链式节点..., "🇦🇺 澳大利亚-住宅-1", ...]：
+#                   生成时被替换为 ["🏠 落地选择"] 或 ["🏠 落地选择", 链式节点..., OpenRung节点..., "🇦🇺 澳大利亚-住宅-1", ...]：
 #                   首项固定为「🏠 落地选择」= 默认跟随「🏠 落地选择」组的选择结果（两组都不动时落到 🚀 节点选择 → WARP）；
-#                   其余成员（链式 + VPN Gate 节点及排序、去重规则）与 __LANDING_PROXIES__ 完全一致；
-#                   列表不直接包含「🚀 节点选择」。无链式且无 VPN Gate 节点时退化为 ["🏠 落地选择"]。
+#                   其余成员（自选链式 + OpenRung + VPN Gate 节点及排序、去重规则）与 __LANDING_PROXIES__ 去掉首项后完全一致；
+#                   列表不直接包含「🚀 节点选择」。无链式、OpenRung 且无 VPN Gate 节点时退化为 ["🏠 落地选择"]。
 #
 # 校验（生成后必做，替换后的成品文件）：
 #   mihomo -t -f ./warp.yaml
@@ -1600,11 +1603,13 @@ sniffer:
 # ---------------------------------------------------------------------------
 # 6. proxies（占位符：生成时整行替换为节点列表，每项 2 空格缩进 + "- " 开头）
 #    __CHAIN_PROXIES__ 行 = 链式落地节点（socks5 / http / https，无节点时整行删除）
+#    __OPENRUNG_PROXIES__ 行 = OpenRung VLESS Reality 落地节点（无可用节点时整行删除）
 #    __VPNGATE_PROXIES__ 行 = VPN Gate OpenVPN 落地节点（无可用节点时整行删除）
 # ---------------------------------------------------------------------------
 proxies:
   __PROXIES__
   __CHAIN_PROXIES__
+  __OPENRUNG_PROXIES__
   __VPNGATE_PROXIES__
 
 # ---------------------------------------------------------------------------
@@ -1627,15 +1632,15 @@ proxy-groups:
     tolerance: 50
     proxies: [__NODE_NAMES__]
   # 统一分流国外 AI 服务：默认首项「🏠 落地选择」（自动跟随「🏠 落地选择」组的出口结果），
-  # 其余成员为全部链式代理与 VPN Gate 落地节点（与「🏠 落地选择」去掉首项后完全一致，不直接列 🚀 节点选择）。
+  # 其余成员依次为自选链式代理 → OpenRung 节点 → VPN Gate 落地节点（与「🏠 落地选择」去掉首项后完全一致，不直接列 🚀 节点选择）。
   # 场景 A（全局住宅）：只在「🏠 落地选择」选住宅落地节点，本组保持默认「🏠 落地选择」即自动走同一住宅出口。
   # 场景 B（仅 AI 单独分流）：「🏠 落地选择」保持默认「🚀 节点选择」，只在本组直接选住宅/链式落地节点。
   - name: "🤖 AI智能体"
     type: select
     proxies: __AI_PROXIES__
-  # 住宅落地出口：默认首项（0 号）固定「🚀 节点选择」= 不追加落地（沿用 🚀 节点选择 的结果，保持原行为）；
-  # 其余成员按「国家代码升序 → 住宅优先于机房 → 序号数值升序」排序后再添加（避免多国节点交错）；
-  # 选中任一落地节点即链式：🚀 节点选择（WARP 载体，见节点块的 dialer-proxy）→ VPN Gate OpenVPN 出口
+  # 落地出口：默认首项（0 号）固定「🚀 节点选择」= 不追加落地（沿用 🚀 节点选择 的结果，保持原行为）；
+  # 其余成员依次为自选链式（KV 顺序）→ OpenRung（broker 排名顺序）→ VPN Gate（按「国家代码升序 → 住宅优先于机房 → 序号数值升序」排序）；
+  # 选中任一落地节点即链式：🚀 节点选择（WARP 载体，见节点块的 dialer-proxy）→ OpenRung Reality / VPN Gate OpenVPN 出口
   # 注意：mihomo 的 openvpn 出站只支持 TCP，VPN Gate 侧也只发 IPv4（节点块里 udp: true 仅为内核 outbound 宣告）
   - name: "🏠 落地选择"
     type: select
@@ -2743,29 +2748,33 @@ function compareVpnGateNames(a, b) {
 
 /**
  * 「🏠 落地选择」与「🤖 AI智能体」两组共享的落地成员名数组（不含任何组首项）：
- * 依次是链式落地节点名（保持传入顺序 = KV 数组顺序，默认添加顺序、可在面板拖拽调整，不排序）与
- * VPN Gate 落地节点名（先排序再添加：国家代码升序 → 住宅优先于机房 → 序号数值升序，见 compareVpnGateNames），
- * 避免多国节点交错、序号跳跃；空名（null / undefined / ""）跳过；重复名只保留第一个；
+ * 依次是链式落地节点名（保持传入顺序 = KV 数组顺序，默认添加顺序、可在面板拖拽调整，不排序）、
+ * OpenRung 落地节点名（保持传入顺序 = broker 排名顺序）与 VPN Gate 落地节点名
+ * （先排序再添加：国家代码升序 → 住宅优先于机房 → 序号数值升序，见 compareVpnGateNames），
+ * 避免多国节点交错、序号跳跃；空名（null / undefined / ""）跳过；重复名按 链式 → OpenRung → VPN Gate 先到先得；
  * 「🚀 节点选择」被排除（避免 AI 组绕过落地选择直连 WARP，也避免落地组首项重复）；不修改传入数组。
  * @param {string[]} vpnGateNames VPN Gate 落地节点名列表（按 proxies 里的定义顺序传入，此处排序只影响分组）
  * @param {string[]} [chainNames] 链式落地节点名列表（按当前节点顺序传入，保持原顺序）
- * @returns {string[]} 去重后的落地节点名数组（顺序：链式传入顺序 → 排序后 VPN Gate）
+ * @param {string[]} [openRungNames] OpenRung 落地节点名列表（保持 broker 排名顺序传入）
+ * @returns {string[]} 去重后的落地节点名数组（顺序：链式传入顺序 → OpenRung 传入顺序 → 排序后 VPN Gate）
  */
-function buildLandingMemberNames(vpnGateNames, chainNames = []) {
+function buildLandingMemberNames(vpnGateNames, chainNames = [], openRungNames = []) {
     const names = Array.isArray(vpnGateNames) ? vpnGateNames : [];
     // 复制（map 产生新数组）后再 filter + sort：绝不原地修改调用方传入的数组
     const sorted = names
         .map(normalizeVpnGateName)
         .filter((text) => text !== "")
         .sort(compareVpnGateNames);
-    const chain = Array.isArray(chainNames) ? chainNames : [];
     const members = [];
     const seen = new Set(["🚀 节点选择"]);
-    for (const raw of chain) {
-        const text = normalizeVpnGateName(raw);
-        if (text === "" || seen.has(text)) continue;
-        seen.add(text);
-        members.push(text);
+    for (const list of [chainNames, openRungNames]) {
+        const items = Array.isArray(list) ? list : [];
+        for (const raw of items) {
+            const text = normalizeVpnGateName(raw);
+            if (text === "" || seen.has(text)) continue;
+            seen.add(text);
+            members.push(text);
+        }
     }
     for (const text of sorted) {
         if (seen.has(text)) continue;
@@ -2777,17 +2786,18 @@ function buildLandingMemberNames(vpnGateNames, chainNames = []) {
 
 /**
  * 把「🏠 落地选择」分组的成员列表渲染成流式列表（`["🚀 节点选择"]` 或
- * `["🚀 节点选择", "我的落地-1", "🇦🇺 澳大利亚-住宅-1", "🇯🇵 日本-住宅-1", ...]`）。
+ * `["🚀 节点选择", "我的落地-1", "🇩🇪 德国 纽伦堡-OpenRung-1", "🇦🇺 澳大利亚-住宅-1", ...]`）。
  * 首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果，行为等价于「不套落地」）；
- * 其余成员由 buildLandingMemberNames 生成（链式保序 + VPN Gate 排序去重）。
+ * 其余成员由 buildLandingMemberNames 生成（链式保序 + OpenRung 保序 + VPN Gate 排序去重）。
  * 所有项（含首项）统一 JSON.stringify：组名含 emoji 与空格，带双引号才能被 YAML 正确解析。
  * @param {string[]} vpnGateNames VPN Gate 落地节点名列表（按 proxies 里的定义顺序传入，此处排序只影响本分组）
  * @param {string[]} [chainNames] 链式落地节点名列表（按当前节点顺序传入，保持原顺序）
+ * @param {string[]} [openRungNames] OpenRung 落地节点名列表（保持 broker 排名顺序传入）
  * @returns {string} 带方括号的流式列表文本；非数组/空数组时返回 `["🚀 节点选择"]`
  */
-function renderLandingProxies(vpnGateNames, chainNames = []) {
+function renderLandingProxies(vpnGateNames, chainNames = [], openRungNames = []) {
     const items = [JSON.stringify("🚀 节点选择")];
-    for (const text of buildLandingMemberNames(vpnGateNames, chainNames)) {
+    for (const text of buildLandingMemberNames(vpnGateNames, chainNames, openRungNames)) {
         items.push(JSON.stringify(text));
     }
     return `[${items.join(", ")}]`;
@@ -2795,17 +2805,18 @@ function renderLandingProxies(vpnGateNames, chainNames = []) {
 
 /**
  * 把「🤖 AI智能体」分组的成员列表渲染成流式列表（`["🏠 落地选择"]` 或
- * `["🏠 落地选择", "我的落地-1", "🇦🇺 澳大利亚-住宅-1", ...]`）。
+ * `["🏠 落地选择", "我的落地-1", "🇩🇪 德国 纽伦堡-OpenRung-1", "🇦🇺 澳大利亚-住宅-1", ...]`）。
  * 首项固定为「🏠 落地选择」（select 默认选索引 0，即默认跟随「🏠 落地选择」组的选择结果），
  * 其余成员与 renderLandingProxies 去掉首项后一致（共用 buildLandingMemberNames 防止排序/过滤规则漂移；
  * 仅在本函数内防御性过滤与组名相同/首项引用的脏数据项，保证 AI 组永不直接自引用）。
  * @param {string[]} vpnGateNames VPN Gate 落地节点名列表（按 proxies 里的定义顺序传入）
  * @param {string[]} [chainNames] 链式落地节点名列表（按当前节点顺序传入，保持原顺序）
+ * @param {string[]} [openRungNames] OpenRung 落地节点名列表（保持 broker 排名顺序传入）
  * @returns {string} 带方括号的流式列表文本；非数组/空数组时返回 `["🏠 落地选择"]`
  */
-function renderAiProxies(vpnGateNames, chainNames = []) {
+function renderAiProxies(vpnGateNames, chainNames = [], openRungNames = []) {
     const items = [JSON.stringify("🏠 落地选择")];
-    for (const text of buildLandingMemberNames(vpnGateNames, chainNames)) {
+    for (const text of buildLandingMemberNames(vpnGateNames, chainNames, openRungNames)) {
         // 防御脏 KV（绕过 API 层 CHAIN_RESERVED_NAMES 校验）：跳过本组名「🤖 AI智能体」防自环，
         // 跳过「🏠 落地选择」防与首项重复；只在 AI 侧过滤，不影响 renderLandingProxies 的历史行为
         if (text === "🤖 AI智能体" || text === "🏠 落地选择") continue;
@@ -2830,29 +2841,33 @@ function normalizeProxyBlock(block) {
  * 按 MIHOMO_TEMPLATE 头部注释的占位符约定，把模板 + 节点数据渲染成最终订阅。
  * 按行处理并跳过注释行：模板头注释里写着占位符名本身，全局 replaceAll 会污染注释。
  *
- * 六个占位符（缺省参数保证旧调用方行为不变）：
+ * 七个占位符（缺省参数保证旧调用方行为不变）：
  *   - __PROXIES__          独占行，整体替换为 proxies 块；
  *   - __CHAIN_PROXIES__    独占行，有链式落地节点则替换为节点块（其前补 1 个空行，与 WARP 节点块
  *                          的分块风格一致），无则整行删除（不留空行）；
+ *   - __OPENRUNG_PROXIES__ 独占行，有 OpenRung 落地节点则替换为节点块（其前补 1 个空行），无则整行删除（不留空行）；
  *   - __VPNGATE_PROXIES__  独占行，有落地节点则替换为节点块（其前补 1 个空行，与 WARP 节点块
  *                          的分块风格一致），无则整行删除（不留空行）；
  *   - __NODE_NAMES__       行内替换为全部 WARP 节点名（🚀 节点选择 / ⚡ 自动选择 两组各一次）；
- *   - __LANDING_PROXIES__  行内替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", 链式节点..., "🇦🇺 澳大利亚-住宅-1", ...]；
- *                          只注入「🏠 落地选择」组的 proxies 行；首项固定「🚀 节点选择」，
- *                          其后是链式节点（保持传入顺序）与 VPN Gate 节点
- *                          （先按国家代码升序 → 住宅优先于机房 → 序号数值升序排序，见 compareVpnGateNames）；
+ *   - __LANDING_PROXIES__  行内替换为 ["🚀 节点选择", ...]；只注入「🏠 落地选择」组的 proxies 行；
+ *                          首项固定「🚀 节点选择」，其后依次为链式节点（保持传入顺序）、OpenRung 节点
+ *                          （保持 broker 排名顺序）与 VPN Gate 节点（先按国家代码升序 → 住宅优先于机房 →
+ *                          序号数值升序排序，见 compareVpnGateNames）；
  *   - __AI_PROXIES__       只注入「🤖 AI智能体」组的 proxies 行，渲染为 ["🏠 落地选择", ...] 或 ["🏠 落地选择"]；
  *                          首项固定「🏠 落地选择」（默认跟随「🏠 落地选择」组出口），其余成员与 __LANDING_PROXIES__
- *                          去掉首项后完全一致（两组共享链式 + VPN Gate 部分，但首项不同）。
+ *                          去掉首项后完全一致（两组共享链式 + OpenRung + VPN Gate 部分，但首项不同）。
  *
  * @param {string} template MIHOMO_TEMPLATE 原文
  * @param {{proxies: string, nodeNames: string[], vpnGateProxies?: string, vpnGateNames?: string[],
- *          chainProxies?: string, chainNames?: string[]}} data
+ *          chainProxies?: string, chainNames?: string[], openRungProxies?: string, openRungNames?: string[]}} data
  *        proxies: 节点块文本，首字符为 "\n"（"\n  - name: ..."）；
  *        nodeNames: 平铺的节点名列表，注入 __NODE_NAMES__；
  *        chainProxies: 链式落地节点块文本（首字符为 "\n"，相邻节点块之间以 1 个空行分隔），
  *                      省略/空串时删除占位行；
  *        chainNames: 链式落地节点名列表（按当前节点顺序），注入 __LANDING_PROXIES__ 与 __AI_PROXIES__；
+ *        openRungProxies: OpenRung VLESS Reality 节点块文本（首字符为 "\n"，相邻节点块之间以 1 个空行分隔），
+ *                         省略/空串时删除占位行；
+ *        openRungNames: OpenRung 节点名列表（保持 broker 排名顺序传入），注入 __LANDING_PROXIES__ 与 __AI_PROXIES__；
  *        vpnGateProxies: VPN Gate 节点块文本（首字符为 "\n"，相邻节点块之间以 1 个空行分隔），
  *                        省略/空串时删除占位行；
  *        vpnGateNames: VPN Gate 节点名列表（按 proxies 定义顺序传入），注入 __LANDING_PROXIES__ 与 __AI_PROXIES__；
@@ -2867,13 +2882,16 @@ function renderMihomoConfig(template, {
     vpnGateNames = [],
     chainProxies = "",
     chainNames = [],
+    openRungProxies = "",
+    openRungNames = [],
 }) {
     if (!proxies || !proxies.trim()) throw new Error("proxies block is empty");
     const names = renderNodeNames(nodeNames);
-    const landing = renderLandingProxies(vpnGateNames, chainNames);
-    const aiLanding = renderAiProxies(vpnGateNames, chainNames);
+    const landing = renderLandingProxies(vpnGateNames, chainNames, openRungNames);
+    const aiLanding = renderAiProxies(vpnGateNames, chainNames, openRungNames);
     const gateBlock = normalizeProxyBlock(vpnGateProxies);
     const chainBlock = normalizeProxyBlock(chainProxies);
+    const openRungBlock = normalizeProxyBlock(openRungProxies);
     const lines = [];
     for (const line of String(template).split("\n")) {
         if (/^\s*#/.test(line)) {
@@ -2890,6 +2908,14 @@ function renderMihomoConfig(template, {
             if (chainBlock) {
                 lines.push("");
                 lines.push(chainBlock);
+            }
+            continue;
+        }
+        if (line.trim() === "__OPENRUNG_PROXIES__") {
+            // 无 OpenRung 节点时整行删除（不留空行）；有节点时前补恰好 1 个空行
+            if (openRungBlock) {
+                lines.push("");
+                lines.push(openRungBlock);
             }
             continue;
         }
@@ -2916,10 +2942,10 @@ function renderMihomoConfig(template, {
 
 /**
  * 生成最终订阅 YAML：按端点配置交叉展开生成全部 WARP 节点，填充策略组与节点名，
- * 并把链式落地节点（socks5 / http / https）与已选点的 VPN Gate OpenVPN 落地节点（带 name）
- * 拼进 proxies、「🏠 落地选择」与「🤖 AI智能体」分组（两组共享同一批链式 + VPN Gate 成员，首项分别为
- * 「🚀 节点选择」与「🏠 落地选择」，即 AI 组默认跟随落地选择组的出口）。
- * 节点块排版：WARP 块之间、链式块之间、落地节点块之间，以及相邻两类节点块之间，
+ * 并把链式落地节点（socks5 / http / https）、OpenRung VLESS Reality 节点与已选点的 VPN Gate OpenVPN
+ * 落地节点（带 name）拼进 proxies、「🏠 落地选择」与「🤖 AI智能体」分组（两组共享同一批链式 + OpenRung +
+ * VPN Gate 成员，首项分别为「🚀 节点选择」与「🏠 落地选择」，即 AI 组默认跟随落地选择组的出口）。
+ * 节点块排版：WARP 块之间、链式块之间、OpenRung 块之间、落地节点块之间，以及相邻两类节点块之间，
  * 均以恰好 1 个空行分隔（空行对 YAML 合法，便于人眼分辨相邻节点块）。
  * @param {object} wg AmneziaWG 设备记录
  * @param {object} masque MASQUE 设备记录
@@ -2932,9 +2958,11 @@ function renderMihomoConfig(template, {
  * @param {boolean} [includeIpv6] 是否为 IPv6 来源请求（为 true 时追加各协议 ipv6s 补充节点）
  * @param {object[]} [chainNodes] 链式落地节点数组（按当前节点顺序传入，直接决定 proxies 与
  *        「🏠 落地选择」「🤖 AI智能体」里的相对顺序）；省略/空数组时不含链式节点
+ * @param {object[]} [openRungNodes] OpenRung VLESS Reality 节点数组（保持 broker 排名顺序传入，
+ *        排在链式之后、VPN Gate 之前）；省略/空数组时不含 OpenRung 节点
  * @returns {string} 可被 mihomo 直接加载的完整 YAML（确定性输出，无时间戳）
  */
-function 生成完整配置(wg, masque, vpnGateNodes = [], endpoints = CFG.endpoints, includeIpv6 = false, chainNodes = []) {
+function 生成完整配置(wg, masque, vpnGateNodes = [], endpoints = CFG.endpoints, includeIpv6 = false, chainNodes = [], openRungNodes = []) {
     const { proxies, nodeNames } = 生成proxies(wg, masque, endpoints, includeIpv6);
     const gate = Array.isArray(vpnGateNodes) ? vpnGateNodes : [];
     // 每个落地节点块自带前导 "\n"；用 "\n" 连接后相邻两块之间恰好是 1 个空行
@@ -2946,6 +2974,12 @@ function 生成完整配置(wg, masque, vpnGateNodes = [], endpoints = CFG.endpo
         : [];
     const chainProxies = chain.map(renderChainProxy).join("\n");
     const chainNames = chain.map((node) => String(node.name));
+    // OpenRung 节点防御性过滤：字段不全 / 非法的整条丢弃，不进 proxies 也不进分组名列表
+    const openRung = Array.isArray(openRungNodes)
+        ? openRungNodes.map(normalizeOpenRungNode).filter((node) => node !== null)
+        : [];
+    const openRungProxies = openRung.map(renderOpenRungProxy).join("\n");
+    const openRungNames = openRung.map((node) => node.name);
     return renderMihomoConfig(MIHOMO_TEMPLATE, {
         proxies,
         nodeNames,
@@ -2953,6 +2987,8 @@ function 生成完整配置(wg, masque, vpnGateNodes = [], endpoints = CFG.endpo
         vpnGateNames,
         chainProxies,
         chainNames,
+        openRungProxies,
+        openRungNames,
     });
 }
 
@@ -3158,7 +3194,7 @@ function 生成Shadowrocket订阅(wg, masque, endpoints = CFG.endpoints, include
  *   - 节点命名：`<国旗> <中文国家名>-<住宅|机房>-<序号>`（国旗与国名间有一个空格），如 `🇯🇵 日本-住宅-1`、`🇯🇵 日本-机房-1`
  *     （国旗由上游 `CountryShort` 转区域指示符；中文名统一由 Intl.DisplayNames 生成，
  *     不做特殊覆盖；Intl 翻译不到时退回上游 `CountryLong` 或国家代码 + 白旗 🏳️）；
- *   - 池是「库存 + 最新版」两层语义：KV 里存的是上一次成功拉取的库存快照（≤24）；
+ *   - 池是「库存 + 最新版」两层语义：KV 里存的是上一次成功拉取的库存快照（全量有效节点，不设数量上限）；
  *     每次 YAML /sub 都直读库存 + 实时请求上游：上游成功 → 先把最新版原样覆写进 KV
  *     （不设过期，上游故障期间库存也不会丢），再把「覆盖前库存 + 最新版」按 host|port
  *     去重合并下发；上游失败 → 不动 KV，只下发库存。
@@ -3174,12 +3210,6 @@ function 生成Shadowrocket订阅(wg, masque, endpoints = CFG.endpoints, include
 
 /** VPN Gate 公共 API 地址（iphone CSV 接口，第 14 列为 .ovpn 的 base64）。 */
 const VPNGATE_API_URL = "https://www.vpngate.net/api/iphone/";
-/**
- * 单次上游最多选取的落地节点数（与上游客户端连接候选上限一致）：
- * 既是一次上游成功写入 KV 库存的节点数上限（库存就是某次上游结果的原样快照，不会累积），
- * 也是响应侧合并前的每边上限——响应 = 库存（≤24）+ 最新版（≤24）去重后最多 48 个。
- */
-const VPNGATE_MAX_NODES = 24;
 /** 拉取 VPN Gate API 的超时（毫秒）；超时后保留流式读取中已完整收到的 CSV 行。 */
 const VPNGATE_TIMEOUT_MS = 6000;
 /** 落地节点块 dialer-proxy 固定指向的分组（WARP 载体，组名带 emoji）。 */
@@ -3202,8 +3232,8 @@ const VPNGATE_LEGACY_NAME_RE = /^[A-Z0-9]+(?:住宅|机房)-[1-9]\d*$/;
  * 国家代码别名：上游偶尔用非 ISO 写法时映射到 ISO 3166-1 alpha-2，保证国旗 emoji 与中文名正确。
  */
 const VPNGATE_COUNTRY_CODE_ALIASES = Object.freeze({ UK: "GB" });
-/** CSV 最多解析的行数（解析满即停）。 */
-const VPNGATE_PARSE_CAP = 600;
+/** CSV 最多解析的行数（解析满即停）：上游解析行数护栏，不是落地节点选取数量上限。 */
+const VPNGATE_PARSE_CAP = 128;
 /** 请求 VPN Gate API 时携带的 User-Agent。 */
 const VPNGATE_USER_AGENT = "Warp.yaml";
 /** .ovpn 缺省值：remote 未写端口、dev、ping、ping-restart 倍数、握手超时。 */
@@ -3520,12 +3550,16 @@ function compareVpnGateNodes(a, b) {
 }
 
 /**
- * 选点：先按排序顺序取每个国家的第一个节点（保证国家覆盖），再按排序顺序补满上限。
+ * 兼容保留的选点函数：默认不做任何数量截断，原样返回传入的全部节点（保持原顺序）。
+ * 落地节点池已取消 24 个上限，buildVpnGatePool 直接对全部合法节点命名、不再调用本函数截断；
+ * 仅当显式传入有限正数 `max` 时，才沿用旧规则（先按排序取每国第一个保证国家覆盖、再按序补满）
+ * 截取前 `max` 个（保留给需要显式上限的调用方 / 旧测试 harness）。
  * @param {object[]} nodes 已排序的节点列表
- * @param {number} max 上限
- * @returns {object[]} 选中的节点（顺序 = 先国家覆盖、后补满）
+ * @param {number} [max] 可选上限（省略或非有限正数时不截断）
+ * @returns {object[]} 选中的节点
  */
 function selectVpnGateNodes(nodes, max) {
+    if (!Number.isFinite(max)) return nodes.slice();
     const limit = max > 0 ? max : 0;
     if (!limit) return [];
     const picked = [];
@@ -3677,9 +3711,9 @@ function nameVpnGateNodes(nodes) {
 }
 
 /**
- * 从 VPN Gate API 的 CSV 正文构建落地节点池（解析 → 过滤 → 去重 → 排序 → 选点 → 命名）。
+ * 从 VPN Gate API 的 CSV 正文构建落地节点池（解析 → 过滤 → 去重 → 排序 → 命名）。
  * 过滤条件：.ovpn 可解码、TCP、remote 合法、内联 ca/cert/key 齐全；
- * 按 `host|port` 去重（保留 CSV 中先出现的）；最多保留 VPNGATE_MAX_NODES 个。
+ * 按 `host|port` 去重（保留 CSV 中先出现的）；不做 24 个数量上限截断（仅受 CSV 解析护栏 VPNGATE_PARSE_CAP 约束）。
  * @param {string} csvText HTTP 响应正文
  * @returns {object[]} 带 name 的落地节点数组（可能为空）
  */
@@ -3711,7 +3745,7 @@ function buildVpnGatePool(csvText) {
         });
     }
     nodes.sort(compareVpnGateNodes);
-    return nameVpnGateNodes(selectVpnGateNodes(nodes, VPNGATE_MAX_NODES));
+    return nameVpnGateNodes(nodes);
 }
 
 /**
@@ -3872,7 +3906,7 @@ function normalizeVpnGateNodes(nodes) {
 /**
  * 取 KV 里的落地节点库存（覆盖前库存）。混合损坏数据只丢坏节点，不整池作废；
  * 缺失 / nodes 非数组 / 读失败（kvJson 已吞错返回 null）→ 空库存。
- * 库存最多取 VPNGATE_MAX_NODES 个（防止外来脏数据把响应撑到 48 个以上）。
+ * 库存不做数量截断（兼容历史 ≤24 库存与大库存），只逐个清洗坏节点。
  * 旧版库存里的纯代码命名（如 `JP住宅-1`，v2 键上线早期写入）
  * 在这里经 nameVpnGateNodes 统一改成当前「国旗 + 空格 + 中文国名」展示名（`🇯🇵 日本-住宅-1`），
  * 因此上游失败只回退库存时也能立刻看到新名字。
@@ -3881,7 +3915,7 @@ function normalizeVpnGateNodes(nodes) {
  */
 function vpnGateStockNodes(cached) {
     if (!cached || !Array.isArray(cached.nodes)) return [];
-    const stock = normalizeVpnGateNodes(cached.nodes).slice(0, VPNGATE_MAX_NODES);
+    const stock = normalizeVpnGateNodes(cached.nodes);
     return nameVpnGateNodes(stock);
 }
 
@@ -3892,7 +3926,7 @@ function vpnGateStockNodes(cached) {
  *     端点不存在 → 追加到末尾；
  *   - 最后统一走 nameVpnGateNodes 重新编号（按 `展示前缀(国旗 + 空格 + 中文名)|类别` 从 1 递增），
  *     因此「库存里已有 `🇯🇵 日本-住宅-1`」与「最新版新端点原名也叫 `🇯🇵 日本-住宅-1`」不会重名。
- * 结果只用于渲染响应（最多 48 个），绝不回写 KV（KV 里只存最新版原样 ≤24 个）。
+ * 结果只用于渲染响应（不设 24/48 个数量上限），绝不回写 KV（KV 里只存最新版原样全量快照）。
  * @param {object[]} stock 覆盖前库存节点（来自 vpnGateStockNodes）
  * @param {object[]} fresh 本次上游最新版节点（来自 buildVpnGatePool，已校验）
  * @returns {object[]} 合并去重并重新命名后的节点数组（新对象，不改入参）
@@ -3978,7 +4012,7 @@ function summarizeVpnGateNodeStats(nodes) {
 
 /**
  * 输出一条 VPN Gate 落地节点拉取统计日志（每次 loadVPNGatePool 调用恰好 1 条），形如：
- *   `[vpngate] {"kv":12,"upstream":24,"merged":30,"stats":{"JP住宅":5,"JP机房":2,"US住宅":3}}`
+ *   `[vpngate] {"kv":35,"upstream":65,"merged":90,"stats":{"JP住宅":20,"JP机房":5,"US住宅":65}}`
  *
  * 四个字段：
  *   - `kv`：本次从 KV 库存读取并归一化后的有效节点数（stock.length）；
@@ -4012,7 +4046,7 @@ function logVpnGatePoolStats(kvCount, upstreamCount, mergedNodes) {
  * 流程：
  *   1) 并行：`kvJson(env, KV_VPNGATE)` 直读 KV 库存（该键不在内存缓存白名单，见第 3.1 节）
  *      并只保留合法节点作为 stock；`fetchVpnGateCsv()` 拉上游 CSV（流式，失败返回 ""）；
- *   2) `buildVpnGatePool(csv)` 解析 → 过滤 → 去重 → 排序 → 选点（≤24）→ 命名，得 fresh；
+ *   2) `buildVpnGatePool(csv)` 解析 → 过滤 → 去重 → 排序 → 命名（全部有效节点，不设数量上限），得 fresh；
  *   3) fresh 非空（上游成功）：**先** `kvPutJson` 把 fresh 原样写进 KV 覆盖旧库存
  *      （不设 expirationTtl：上游故障期间库存不会过期，直到下次成功覆写；写入的是 fresh
  *      而不是合并结果，避免 KV 越写越大），**再**返回 mergeVpnGatePools(stock, fresh)；
@@ -4061,6 +4095,391 @@ async function loadVPNGatePool(env) {
     logVpnGatePoolStats(stock.length, fresh.length, merged);
     return merged;
 }
+
+/* ============================================================================
+ * 8.5 OpenRung Reality 链式落地来源
+ *
+ * 来源：OpenRung 公共 broker（https://broker.openrung.org/api/v1/relays?limit=50）。
+ * 每次 YAML /sub 与 VPN Gate 池、ips.json、自选链式节点并行实时拉取（同步并发，无 KV 缓存）；
+ * 只收 protocol === "vless-reality-vision" 且字段合法的节点，按规范化 host|port 去重，保持上游
+ * relays 原顺序（broker 排名顺序），命名为 `<国旗> <中文国家名> <中文城市名>-OpenRung-<序号>`。
+ * 任何失败（超时 / 非 2xx / 异常 / 非法 JSON / 无有效节点）一律返回 []，绝不影响订阅与 VPN Gate。
+ * 小火箭分支不请求 OpenRung。节点块 dialer-proxy 固定指向「🚀 节点选择」。
+ * ========================================================================== */
+
+/** OpenRung broker 公共中继接口。 */
+const OPENRUNG_API_URL = "https://broker.openrung.org/api/v1/relays?limit=50";
+/** 拉取 OpenRung 接口的超时（毫秒）。 */
+const OPENRUNG_TIMEOUT_MS = 6000;
+/** OpenRung 节点渲染 dialer-proxy 固定指向的分组。 */
+const OPENRUNG_DIALER_PROXY = "🚀 节点选择";
+/** OpenRung 节点仅接受的协议标识。 */
+const OPENRUNG_PROTOCOL = "vless-reality-vision";
+/** OpenRung 默认 flow（上游 flow 为空时使用）。 */
+const OPENRUNG_DEFAULT_FLOW = "xtls-rprx-vision";
+/** OpenRung 节点名后缀（-OpenRung-<从 1 起的序号>）。 */
+const OPENRUNG_NODE_NAME_RE = /-OpenRung-[1-9]\d*$/;
+/** UUID 形态（client_id 校验）。 */
+const OPENRUNG_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** 无空白与控制字符的安全 token（server_name / flow 校验）。 */
+const OPENRUNG_SAFE_TOKEN_RE = /^[^\s\u0000-\u001f\u007f]+$/;
+/** 控制字符（含 DEL 与 C1 区）。 */
+const OPENRUNG_CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
+
+/** OpenRung 常见城市英 → 中映射（Intl.DisplayNames 不支持城市名，内置常见城市 + 原文兜底）。 */
+const OPENRUNG_CITY_ZH = Object.freeze({
+    "Nuremberg": "纽伦堡",
+    "Amsterdam": "阿姆斯特丹",
+    "Helsinki": "赫尔辛基",
+    "Sofia": "索菲亚",
+    "Vienna": "维也纳",
+    "Secaucus": "锡考克斯",
+    "Washington": "华盛顿",
+    "Los Angeles": "洛杉矶",
+    "Falkenstein/Vogtl.": "福尔肯施泰因",
+    "Falkenstein": "福尔肯施泰因",
+    "Frankfurt": "法兰克福",
+    "Frankfurt am Main": "法兰克福",
+    "Berlin": "柏林",
+    "Munich": "慕尼黑",
+    "Hamburg": "汉堡",
+    "Düsseldorf": "杜塞尔多夫",
+    "Dusseldorf": "杜塞尔多夫",
+    "Cologne": "科隆",
+    "Stuttgart": "斯图加特",
+    "Leipzig": "莱比锡",
+    "Dresden": "德累斯顿",
+    "Karlsruhe": "卡尔斯鲁厄",
+    "Mannheim": "曼海姆",
+    "Nuremberg (Nürnberg)": "纽伦堡",
+    "Nürnberg": "纽伦堡",
+    "London": "伦敦",
+    "Manchester": "曼彻斯特",
+    "Paris": "巴黎",
+    "Marseille": "马赛",
+    "Madrid": "马德里",
+    "Barcelona": "巴塞罗那",
+    "Milan": "米兰",
+    "Rome": "罗马",
+    "Warsaw": "华沙",
+    "Prague": "布拉格",
+    "Budapest": "布达佩斯",
+    "Bucharest": "布加勒斯特",
+    "Stockholm": "斯德哥尔摩",
+    "Copenhagen": "哥本哈根",
+    "Oslo": "奥斯陆",
+    "Brussels": "布鲁塞尔",
+    "Dublin": "都柏林",
+    "Zurich": "苏黎世",
+    "Zürich": "苏黎世",
+    "Geneva": "日内瓦",
+    "Lisbon": "里斯本",
+    "Athens": "雅典",
+    "Istanbul": "伊斯坦布尔",
+    "Tallinn": "塔林",
+    "Riga": "里加",
+    "Vilnius": "维尔纽斯",
+    "Tokyo": "东京",
+    "Osaka": "大阪",
+    "Seoul": "首尔",
+    "Singapore": "新加坡",
+    "Hong Kong": "香港",
+    "Taipei": "台北",
+    "Bangkok": "曼谷",
+    "Jakarta": "雅加达",
+    "Kuala Lumpur": "吉隆坡",
+    "Mumbai": "孟买",
+    "New Delhi": "新德里",
+    "Delhi": "德里",
+    "Bangalore": "班加罗尔",
+    "Dubai": "迪拜",
+    "Sydney": "悉尼",
+    "Melbourne": "墨尔本",
+    "Auckland": "奥克兰",
+    "New York": "纽约",
+    "Chicago": "芝加哥",
+    "Dallas": "达拉斯",
+    "Seattle": "西雅图",
+    "San Francisco": "旧金山",
+    "San Jose": "圣何塞",
+    "Ashburn": "阿什本",
+    "Atlanta": "亚特兰大",
+    "Miami": "迈阿密",
+    "Boston": "波士顿",
+    "Denver": "丹佛",
+    "Houston": "休斯顿",
+    "Phoenix": "菲尼克斯",
+    "Portland": "波特兰",
+    "Las Vegas": "拉斯维加斯",
+    "Toronto": "多伦多",
+    "Vancouver": "温哥华",
+    "Montreal": "蒙特利尔",
+    "São Paulo": "圣保罗",
+    "Sao Paulo": "圣保罗",
+});
+
+/**
+ * 清洗 OpenRung 城市文本：去控制字符、折叠内部空白、去首尾空白。
+ * @param {unknown} raw 上游 city
+ * @returns {string} 清洗后的城市文本（可能为空串）
+ */
+function cleanOpenRungCity(raw) {
+    if (typeof raw !== "string") return "";
+    const text = raw.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/\s+/g, " ").trim();
+    return text.slice(0, 60);
+}
+
+/**
+ * 取中文城市名：命中内置字典用中文名，未命中用清洗后的原文，空 city 返回空串（由调用方省略城市段）。
+ * @param {unknown} raw 上游 city
+ * @returns {string}
+ */
+function openRungCityLabel(raw) {
+    const cleaned = cleanOpenRungCity(raw);
+    if (!cleaned) return "";
+    return OPENRUNG_CITY_ZH[cleaned] || cleaned;
+}
+
+/**
+ * 归一单个 OpenRung 原始 relay 描述符；不合法返回 null（绝不抛错）。
+ * @param {unknown} item 上游 relays[i]
+ * @returns {object|null} 归一后的节点字段（不含 name）与展示前缀 prefix
+ */
+function parseOpenRungRelay(item) {
+    try {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return null; const rec = /** @type {Record<string, any>} */ (item); // 仅类型层面收窄为可索引对象，运行时判定不变
+        if (rec.protocol !== OPENRUNG_PROTOCOL) return null;
+        const host = normalizeChainHost(rec.public_host);
+        if (!host) return null;
+        const port = parseChainPort(rec.public_port);
+        if (!port) return null;
+        const uuid = typeof rec.client_id === "string" ? rec.client_id.trim() : "";
+        if (!OPENRUNG_UUID_RE.test(uuid)) return null;
+        const realityPublicKey = typeof rec.reality_public_key === "string" ? rec.reality_public_key.trim() : "";
+        if (!realityPublicKey || realityPublicKey.length > 256 || OPENRUNG_CONTROL_RE.test(realityPublicKey)) return null;
+        const serverName = typeof rec.server_name === "string" ? rec.server_name.trim() : "";
+        if (!serverName || !OPENRUNG_SAFE_TOKEN_RE.test(serverName)) return null;
+
+        let flow = OPENRUNG_DEFAULT_FLOW;
+        if (rec.flow !== undefined && rec.flow !== null) {
+            if (typeof rec.flow !== "string") return null;
+            const flowText = rec.flow.trim();
+            if (flowText !== "") {
+                if (!OPENRUNG_SAFE_TOKEN_RE.test(flowText)) return null;
+                flow = flowText;
+            }
+        }
+
+        let shortId = "";
+        if (typeof rec.short_id === "string") {
+            const sid = rec.short_id.trim();
+            if (sid && sid.length <= 128 && !OPENRUNG_CONTROL_RE.test(sid)) shortId = sid;
+        }
+
+        const countryRaw = typeof rec.country === "string" ? rec.country.replace(OPENRUNG_CONTROL_RE, " ").trim() : "";
+        const cc = normalizeVpnGateCountryCode(rec.country_code);
+        const country = resolveVpnGateCountry(cc, countryRaw);
+        const cityLabel = openRungCityLabel(rec.city);
+        const countryPrefix = `${country.flag} ${country.name}`;
+        const prefix = cityLabel ? `${countryPrefix} ${cityLabel}` : countryPrefix;
+
+        return { host, port, uuid, flow, serverName, realityPublicKey, shortId, countryCode: country.cc, prefix };
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * 从 OpenRung broker JSON（字符串或已解析对象）构建 OpenRung 节点池：
+ * 过滤非 Reality / 坏字段节点 → 按规范化 `host|port` 去重（保留上游先出现者）→
+ * 按展示前缀（`<国旗> <国家> [<城市>]`）各自从 1 递增编号 `<prefix>-OpenRung-<n>`。
+ * 内部保持上游 `relays` 原始顺序（broker 排名顺序），不按国家代码重排。
+ * @param {string|object} payload JSON 文本或已解析对象
+ * @returns {object[]} 带 name 的 OpenRung 节点数组（可能为空；永不抛错）
+ */
+function buildOpenRungPool(payload) {
+    try {
+        let data = payload;
+        if (typeof payload === "string") {
+            if (!payload.trim()) return [];
+            data = JSON.parse(payload);
+        }
+        if (!data || typeof data !== "object" || Array.isArray(data) || !Array.isArray(data.relays)) return [];
+        const seenEndpoint = new Set();
+        const counters = new Map();
+        const out = [];
+        for (const item of data.relays) {
+            const parsed = parseOpenRungRelay(item);
+            if (!parsed) continue;
+            const key = `${parsed.host}|${parsed.port}`;
+            if (seenEndpoint.has(key)) continue;
+            seenEndpoint.add(key);
+            const { prefix, ...fields } = parsed;
+            const index = (counters.get(prefix) || 0) + 1;
+            counters.set(prefix, index);
+            out.push({ ...fields, name: `${prefix}-OpenRung-${index}` });
+        }
+        return out;
+    } catch {
+        return [];
+    }
+}
+
+/**
+ * 归一化单条 OpenRung 节点对象（用于防御外部传入 / 脏数据节点在生成订阅时注入坏块）。
+ * 同时兼容内部字段名（uuid/serverName/realityPublicKey/shortId）与上游/常见别名
+ * （clientId/client_id/servername/server_name/publicKey/reality_public_key/short_id）。
+ * @param {unknown} node 待归一节点
+ * @returns {object|null} 合法节点（含规范 host/port/字符串字段），非法返回 null
+ */
+function normalizeOpenRungNode(node) {
+    try {
+        if (!node || typeof node !== "object" || Array.isArray(node)) return null; const rec = /** @type {Record<string, any>} */ (node); // 仅类型层面收窄为可索引对象，运行时判定不变
+        const name = typeof rec.name === "string" ? rec.name.trim() : "";
+        if (!name || !OPENRUNG_NODE_NAME_RE.test(name) || OPENRUNG_CONTROL_RE.test(name)) return null;
+        const host = normalizeChainHost(rec.host !== undefined ? rec.host : (rec.server !== undefined ? rec.server : rec.public_host));
+        if (!host) return null;
+        const port = parseChainPort(rec.port !== undefined ? rec.port : rec.public_port);
+        if (!port) return null;
+        const uuidRaw = rec.uuid !== undefined ? rec.uuid : (rec.clientId !== undefined ? rec.clientId : rec.client_id);
+        const uuid = typeof uuidRaw === "string" ? uuidRaw.trim() : "";
+        if (!OPENRUNG_UUID_RE.test(uuid)) return null;
+        const pbkRaw = rec.realityPublicKey !== undefined
+            ? rec.realityPublicKey
+            : (rec.publicKey !== undefined ? rec.publicKey : rec.reality_public_key);
+        const realityPublicKey = typeof pbkRaw === "string" ? pbkRaw.trim() : "";
+        if (!realityPublicKey || realityPublicKey.length > 256 || OPENRUNG_CONTROL_RE.test(realityPublicKey)) return null;
+        const sniRaw = rec.serverName !== undefined
+            ? rec.serverName
+            : (rec.servername !== undefined ? rec.servername : (rec.sni !== undefined ? rec.sni : rec.server_name));
+        const serverName = typeof sniRaw === "string" ? sniRaw.trim() : "";
+        if (!serverName || !OPENRUNG_SAFE_TOKEN_RE.test(serverName)) return null;
+
+        let flow = OPENRUNG_DEFAULT_FLOW;
+        if (rec.flow !== undefined && rec.flow !== null) {
+            if (typeof rec.flow !== "string") return null;
+            const flowText = rec.flow.trim();
+            if (flowText !== "") {
+                if (!OPENRUNG_SAFE_TOKEN_RE.test(flowText)) return null;
+                flow = flowText;
+            }
+        }
+        const sidRaw = rec.shortId !== undefined ? rec.shortId : rec.short_id;
+        let shortId = "";
+        if (typeof sidRaw === "string") {
+            const sid = sidRaw.trim();
+            if (sid && sid.length <= 128 && !OPENRUNG_CONTROL_RE.test(sid)) shortId = sid;
+        }
+        return { name, host, port, uuid, flow, serverName, realityPublicKey, shortId };
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * 归一 OpenRung 节点列表并按 `host|port` 与 `name` 去重（保留先出现者）。
+ * @param {unknown} nodes 原始列表
+ * @returns {object[]} 合法且不重复的新数组
+ */
+function normalizeOpenRungNodes(nodes) {
+    if (!Array.isArray(nodes)) return [];
+    const seenEndpoint = new Set();
+    const seenName = new Set();
+    const out = [];
+    for (const raw of nodes) {
+        const node = normalizeOpenRungNode(raw);
+        if (!node) continue;
+        const endpoint = `${node.host}|${node.port}`;
+        if (seenEndpoint.has(endpoint) || seenName.has(node.name)) continue;
+        seenEndpoint.add(endpoint);
+        seenName.add(node.name);
+        out.push(node);
+    }
+    return out;
+}
+
+/**
+ * 把一条 OpenRung 节点渲染成 mihomo VLESS Reality 列表项（首字符 "\n"，2 空格缩进）。
+ * 字符串统一 JSON.stringify；shortId 为空时省略 `short-id`；无效节点返回空串。
+ * @param {object} node OpenRung 节点
+ * @returns {string} YAML 列表项文本（或无效时的空串）
+ */
+function renderOpenRungProxy(node) {
+    const data = normalizeOpenRungNode(node);
+    if (!data) return "";
+    const lines = [
+        `  - name: ${JSON.stringify(data.name)}`,
+        "    type: vless",
+        `    server: ${JSON.stringify(data.host)}`,
+        `    port: ${data.port}`,
+        `    uuid: ${JSON.stringify(data.uuid)}`,
+        "    udp: true",
+        "    tls: true",
+        `    flow: ${JSON.stringify(data.flow)}`,
+        `    servername: ${JSON.stringify(data.serverName)}`,
+        "    reality-opts:",
+        `      public-key: ${JSON.stringify(data.realityPublicKey)}`,
+    ];
+    if (data.shortId) lines.push(`      short-id: ${JSON.stringify(data.shortId)}`);
+    lines.push("    client-fingerprint: chrome");
+    lines.push("    network: tcp");
+    lines.push(`    dialer-proxy: ${JSON.stringify(OPENRUNG_DIALER_PROXY)}`);
+    return `\n${lines.join("\n")}`;
+}
+
+/**
+ * 拉取 OpenRung broker JSON（6s 超时，仅 2xx 视为成功，永不抛错）。
+ * 优先用 res.json()，环境不支持 / 解析抛错时回退 res.text()；统一返回 JSON 文本（失败返回 ""）。
+ * @returns {Promise<string>} JSON 文本或空串
+ */
+async function fetchOpenRungRelays() {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+        try { controller.abort(); } catch { /* 忽略 */ }
+    }, OPENRUNG_TIMEOUT_MS);
+    try {
+        const res = await fetch(OPENRUNG_API_URL, {
+            method: "GET",
+            headers: { "User-Agent": VPNGATE_USER_AGENT },
+            signal: controller.signal,
+        });
+        if (!res || !res.ok) return "";
+        if (typeof res.json === "function") {
+            try {
+                const data = await res.json();
+                if (data && typeof data === "object" && Array.isArray(data.relays)) return JSON.stringify(data);
+            } catch { /* 回退 text() */ }
+        }
+        if (typeof res.text === "function") {
+            const text = await res.text();
+            return typeof text === "string" ? text : "";
+        }
+        return "";
+    } catch {
+        return "";
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/**
+ * 加载 OpenRung 节点池：每次 YAML 订阅实时并行拉取，无 KV 读写、失败降级为 []，永不抛错。
+ * 不新增 console 日志出口（遵循仓库仅保留唯一 [vpngate] 日志出口的脱敏/日志契约）。
+ * @param {object} [_env] Worker 环境（保留参数位与 loadVPNGatePool 风格一致；OpenRung 不使用 KV）
+ * @returns {Promise<object[]>} OpenRung 节点数组（可能为空）
+ */
+async function loadOpenRungPool(_env) {
+    try {
+        const text = await fetchOpenRungRelays();
+        if (!text) return [];
+        return normalizeOpenRungNodes(buildOpenRungPool(text));
+    } catch {
+        return [];
+    }
+}
+
+/** parseOpenRungRelays 为 buildOpenRungPool 的同义导出（兼容测试按不同命名导入）。 */
+const parseOpenRungRelays = buildOpenRungPool;
 
 /* ============================================================================
  * 9. 管理页静态反代
@@ -4473,16 +4892,17 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
             const endpoints = await resolveEndpoints(env, ua);
             body = 生成Shadowrocket订阅(wg, masque, endpoints, includeIpv6);
         } else {
-            // YAML 订阅：并行取 VPN Gate 落地节点（库存 + 上游最新版合并）、在线端点配置与
-            // 链式落地节点（直读 KV）。三者都永不抛错：落地节点为空时「🏠 落地选择」只剩
-            // ["🚀 节点选择"]；resolveEndpoints 失败时回退内置 CFG.endpoints；链式节点读失败
-            // 按空列表处理。订阅照常 200。
-            const [vpnGateNodes, endpoints, chainNodes] = await Promise.all([
+            // YAML 订阅：并行取 VPN Gate 落地节点（库存 + 上游最新版合并）、OpenRung Reality 落地节点
+            // （实时拉 broker，无 KV）、在线端点配置与链式落地节点（直读 KV）。四者都永不抛错：
+            // 落地节点为空时「🏠 落地选择」只剩 ["🚀 节点选择"]；resolveEndpoints 失败时回退内置
+            // CFG.endpoints；链式节点读失败按空列表处理。订阅照常 200。
+            const [vpnGateNodes, endpoints, chainNodes, openRungNodes] = await Promise.all([
                 loadVPNGatePool(env),
                 resolveEndpoints(env, ua),
                 readChainNodes(env),
+                loadOpenRungPool(env),
             ]);
-            body = 生成完整配置(wg, masque, vpnGateNodes, endpoints, includeIpv6, chainNodes);
+            body = 生成完整配置(wg, masque, vpnGateNodes, endpoints, includeIpv6, chainNodes, openRungNodes);
         }
     } catch {
         // 凭证损坏同样不给提示，避免暴露内部状态
@@ -4531,7 +4951,7 @@ async function handleStats(env, method = "GET", ua = "") {
  *   {id, name, protocol("socks5"|"http"|"https"), host, port(1..65535),
  *    username, password, source("custom"|"cm"), createdAt}
  *   - username/password 要么都填、要么都空（只填一个直接拒绝）；
- *   - 节点名全局唯一，且不得与保留名 / WARP 节点名 / VPN Gate 落地节点名形态冲突；
+ *   - 节点名全局唯一，且不得与保留名 / WARP 节点名 / VPN Gate / OpenRung 落地节点名形态冲突；
  *   - 同一 protocol + host + port + username 的代理只允许添加一次；
  *   - host 为 IPv6 时统一存**规范化形态**（见 normalizeChainHost：小写、去前导零、零段压缩），
  *     去重与验证凭据都按同一形态比较；读 KV 时 normalizeChainNode 会顺带把历史非规范写法归一；
@@ -4541,7 +4961,8 @@ async function handleStats(env, method = "GET", ua = "") {
  * 订阅渲染：YAML 分支里渲染为 mihomo socks5 / http 节点（https => http + tls + skip-cert-verify +
  *   alpn: ["http/1.1"]，强制只协商 HTTP/1.1 以防客户端回落到 h2），
  *   均带 dialer-proxy: "🚀 节点选择"；按 KV 数组顺序（默认添加顺序，PATCH /api/chain 可重排）排在
- *   VPN Gate 节点之前进入「🏠 落地选择」分组与「🤖 AI智能体」分组（两组成员列表一致）。
+ *   OpenRung 与 VPN Gate 节点之前进入「🏠 落地选择」分组与「🤖 AI智能体」分组
+ *   （两组落地成员均为 自选链式 → OpenRung → VPN Gate，组首项分别为 🚀 节点选择 与 🏠 落地选择）。
  *   小火箭订阅不含链式节点。
  * ========================================================================== */
 
@@ -4582,6 +5003,8 @@ const CHAIN_WARP_NAME_RE = new RegExp(
 
 /** VPN Gate 落地节点名形态：以 -住宅-<n> / -机房-<n> 结尾。 */
 const CHAIN_VPNGATE_NAME_RE = /-(?:住宅|机房)-\d+$/;
+/** OpenRung 落地节点名形态：以 -OpenRung-<n> 结尾。 */
+const CHAIN_OPENRUNG_NAME_RE = /-OpenRung-\d+$/;
 
 /**
  * 解析协议字段：统一小写并限定 socks5 / http / https。
@@ -4617,7 +5040,8 @@ function parseChainPort(value) {
  * `0:0:0:0:0:0:0:1` → `::1`），因此同一地址的不同写法会落到同一个字符串上，去重（`chainProxyKey`）与
  * 验证凭据（`chainVerifySigningString`）都按同一形态比较，无法再用等价写法绕过。
  * 读 KV 时 `normalizeChainNode` 复用本函数，历史遗留的非规范写法会被顺带归一。
- * 域名与 IPv4 原样返回（**不**套 URL 解析，避免域名被改写）。
+ * 域名统一小写并去掉末尾一个根点（`EXAMPLE.COM.` → `example.com`），与 IPv6 一样落到同一字符串上；
+ * 空标签、连字符开头 / 结尾的标签、纯数字但不是严格点分四段的写法一律拒绝。
  * @param {unknown} value 原始值
  * @returns {string} 归一化后的主机（IPv6 为规范形态），或空串表示非法
  */
@@ -4640,6 +5064,24 @@ function normalizeChainHost(value) {
         }
         if (!canonical) return "";
         host = canonical;
+        return host;
+    }
+    // 域名 / IPv4 规范化：小写 + 去掉末尾一个根点，等价写法（example.com. / EXAMPLE.COM）
+    // 落到同一字符串，去重与验证凭据不再被等价拼写绕过；历史 KV 里的旧写法读时顺带归一。
+    host = host.toLowerCase();
+    if (host.endsWith(".")) host = host.slice(0, -1);
+    if (!host || host.length > 253) return "";
+    const labels = host.split(".");
+    for (const label of labels) {
+        if (!label || label.length > 63 || label.startsWith("-") || label.endsWith("-")) return "";
+    }
+    // 纯数字主机只能是严格点分四段 IPv4（四段、无前导零、每段 <= 255），
+    // 否则 999.999.999.999 / 010.0.0.1 / 1.2.3 这类写法会混过校验、渲染进订阅。
+    if (labels.every((label) => /^\d+$/.test(label))) {
+        if (labels.length !== 4) return "";
+        for (const label of labels) {
+            if ((label.length > 1 && label.startsWith("0")) || Number(label) > 255) return "";
+        }
     }
     return host;
 }
@@ -4739,6 +5181,9 @@ function chainNameShapeConflict(name) {
     }
     if (CHAIN_VPNGATE_NAME_RE.test(text)) {
         return "节点名称与 VPN Gate 落地节点命名规则冲突（不得以 -住宅-序号 / -机房-序号 结尾）";
+    }
+    if (CHAIN_OPENRUNG_NAME_RE.test(text)) {
+        return "节点名称与 OpenRung 落地节点命名规则冲突（不得以 -OpenRung-序号 结尾）";
     }
     return "";
 }
@@ -7180,7 +7625,7 @@ export default {
                 // 一旦被浏览器缓存，已登录用户可能绕过上面的会话判定又看到登录页。
                 // 上游缓存键含完整 ${base}/login.html（换源后 URL 自然变化）；仅 2xx 上游响应缓存 300 秒，
                 // 非 2xx 一律不缓存（TTL=-1），避免源站路径修好后仍被旧的 404/5xx 缓存卡住。
-                let failureReason = "network";
+                let failureReason = /** @type {"network" | "http"} */ ("network"); // 字面量联合类型标注，运行时初值不变
                 let upstreamStatus = 0;
                 try {
                     const r = await fetch(`${base}/login.html`, {
@@ -7315,6 +7760,15 @@ export {
     chainProxyKey,
     renderChainProxy,
     renderLandingProxies,
+    // OpenRung 链式代理来源与分组纯函数：供自检 / 测试复用
+    buildOpenRungPool,
+    parseOpenRungRelays,
+    renderOpenRungProxy,
+    normalizeOpenRungNode,
+    fetchOpenRungRelays,
+    loadOpenRungPool,
+    buildLandingMemberNames,
+    renderAiProxies,
     normalizeProxyBlock,
     // 链式落地节点验证凭据（verifyToken）签发 / 校验：供自检 / 测试复用
     issueChainVerifyToken,
